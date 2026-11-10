@@ -1,0 +1,49 @@
+Board One (Server):
+from lab
+Red Yellow Green LEDs with 220k resistor
+Piezo Buzzer
+470 uf 16v capacitator
+Adafruit RFM9x LoRa with antennae
+so far not using atecc, servo, OLED, MPU or BMP
+
+Bare 5v Relay SRD-05VDC-SL-C connected to a 1k resistor and 2n2222 transistor
+which powers a 3-6V motor spinning a fan
+Connections: D12 powers the fan. for more detail about how the relay is wired, ask darius
+
+all other connections are the same as the lab
+LED 1 · red / LED 2 · yellow / LED 3 · green
+D2 / D4 / D15
+1
+Button 1 / Button 2
+D32 / D33
+1
+Potentiometer wiper
+D34
+1
+Buzzer
+D27
+1
+OLED SCK · SDA (MOSI) · CS · DC · RES
+D18 · D23 · D5 · D16 · D17
+1
+I²C SDA · SCL
+D21 · D22
+2
+MPU-6050 INT (optional)
+D35
+2
+Servo signal · 5 V rail
+D13 · VIN
+3
+LoRa MISO · CS · RST · G0
+D19 · D14 · D26 · D25
+4
+
+Board two (Edge)
+ELEGOO Arduino R3
+9v Battery and adapter
+Adafruit RFM9x LoRa with antennae (not wired yet)
+Flying fish MH MQ sensor
+Connections: 5V and GRND as expected, AO connected to A0, DO unused
+
+Bbasdfsdf
