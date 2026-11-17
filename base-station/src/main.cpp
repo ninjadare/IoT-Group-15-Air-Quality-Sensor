@@ -1,0 +1,277 @@
+// Base station — vertical-slice firmware.
+//
+// Receives LoRa packets from the edge node, runs a non-blocking NORMAL / WARNING / CRITICAL
+// state machine on the reported raw_adc, drives the LEDs + fan relay, and forwards everything
+// to the PC as one JSON line per event on USB serial:
+//   {"type":"rx", ..., "state":"NORMAL","fan":false,"payload":{...edge JSON...}}
+//   {"type":"state","from":"NORMAL","to":"WARNING","adc":172,"source":"lora","fan":true}
+//   {"type":"heartbeat", ...}   every 10 s
+//
+// Outputs:  NORMAL   green solid, fan off
+//           WARNING  yellow solid, fan on
+//           CRITICAL red solid,   fan on
+//           NO_DATA  yellow blinking, fan left as it was (no packet yet, or link lost:
+//                    nothing for 3 edge periods + 5 s)
+// The fan keeps running FAN_OFF_DELAY_MS after the alarm clears, so the relay doesn't chatter
+// around a threshold.
+//
+// Test mode: press button 1 (D32) to toggle potentiometer injection (D34). While on, LoRa
+// packets are received and DROPPED (counted in the heartbeat as lora_dropped), and the pot
+// drives the FSM instead. The pot's full turn maps to 0..POT_SIM_MAX so the travel splits into
+// even thirds: NORMAL | WARNING | CRITICAL. The FSM is fed every 100 ms (snappy), and a
+// simulated reading is printed every second:
+//   {"type":"rx","simulated":true,...,"payload":{"node":"POT","seq":N,"raw_adc":N,"status":"ok"}}
+// No buzzer / OLED / crypto yet.
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <RH_RF95.h>
+#include <esp_system.h>
+
+// ---- Pins ----
+const uint8_t PIN_LORA_CS  = 14;
+const uint8_t PIN_LORA_RST = 26;
+const uint8_t PIN_LORA_IRQ = 25;
+const uint8_t PIN_OLED_CS  = 5;    // shares the SPI bus; hold it deselected
+const uint8_t PIN_LED_RED  = 2;
+const uint8_t PIN_LED_YEL  = 4;
+const uint8_t PIN_LED_GRN  = 15;
+const uint8_t PIN_FAN      = 12;   // HIGH = relay on = fan spinning
+const uint8_t PIN_BTN1     = 32;   // active LOW
+const uint8_t PIN_POT      = 34;
+
+// ---- Thresholds on edge raw_adc (Uno 10-bit, 0-1023). Clean warm air reads ~50-60. ----
+// Gas (e.g. IPA vapour) lowers Rs, which RAISES raw_adc. Tune these after the IPA test.
+const int ADC_WARNING  = 150;
+const int ADC_CRITICAL = 300;
+const int HYSTERESIS   = 20;       // must drop this far below a threshold to step down
+
+// ---- Timing ----
+const float         LORA_FREQ_MHZ   = 915.0;
+const unsigned long HEARTBEAT_MS    = 10000UL;
+// NO_DATA if nothing arrives for 3 edge periods + 5 s. The edge reports its period ("period_s")
+// in every packet, so this follows whichever edge firmware (slice test 10 s / regular 300 s) runs.
+const unsigned long DEFAULT_PERIOD_S = 10;
+const unsigned long FAN_OFF_DELAY_MS = 5000UL;  // fan keeps running this long after the alarm
+                                                // clears. DEMO value; ~30000 for deployment.
+const unsigned long POT_SAMPLE_MS   = 100UL;    // FSM update rate in pot mode
+const unsigned long POT_PRINT_MS    = 1000UL;   // simulated-reading print/log rate
+// Full pot turn -> 0..POT_SIM_MAX, i.e. NORMAL / WARNING / CRITICAL each get a third of the knob.
+const int POT_SIM_MAX = ADC_CRITICAL + (ADC_CRITICAL - ADC_WARNING);
+const unsigned long BLINK_MS        = 500UL;
+const unsigned long DEBOUNCE_MS     = 50UL;
+
+enum State { NO_DATA, NORMAL, WARNING, CRITICAL };
+const char *stateName(State s) {
+  switch (s) { case NORMAL: return "NORMAL"; case WARNING: return "WARNING";
+               case CRITICAL: return "CRITICAL"; default: return "NO_DATA"; }
+}
+
+RH_RF95 rf95(PIN_LORA_CS, PIN_LORA_IRQ);
+bool loraOk = false;
+uint32_t rxCount = 0;
+
+State state = NO_DATA;
+bool fanOn = false;
+unsigned long lastAlarmMs = 0;     // last time state was WARNING/CRITICAL
+unsigned long edgePeriodS = DEFAULT_PERIOD_S;
+unsigned long lastHeartbeat = 0, lastReadingMs = 0, lastPotSample = 0, lastPotPrint = 0;
+bool injection = false;
+uint32_t potSeq = 0, loraDropped = 0;
+int lastBtn = HIGH, btnStable = HIGH;
+unsigned long btnChangedAt = 0;
+
+// ---------------------------------------------------------------- outputs
+
+void setFan(bool on, unsigned long now) {
+  if (on == fanOn) return;
+  fanOn = on;
+  digitalWrite(PIN_FAN, on ? HIGH : LOW);
+  Serial.printf("{\"type\":\"fan\",\"fan\":%s,\"ms\":%lu}\n", on ? "true" : "false", now);
+}
+
+void updateOutputs(unsigned long now) {
+  bool blink = (now / BLINK_MS) % 2;
+  digitalWrite(PIN_LED_GRN, state == NORMAL);
+  digitalWrite(PIN_LED_YEL, state == WARNING || (state == NO_DATA && blink));
+  digitalWrite(PIN_LED_RED, state == CRITICAL);
+  // Fan runs during an alarm and for FAN_OFF_DELAY_MS after it clears, however long the alarm
+  // lasted. NO_DATA leaves the fan as it is, so a link lost mid-alarm keeps venting.
+  if (state == WARNING || state == CRITICAL) { lastAlarmMs = now; setFan(true, now); }
+  else if (state == NORMAL && now - lastAlarmMs >= FAN_OFF_DELAY_MS) setFan(false, now);
+}
+
+// ---------------------------------------------------------------- state machine
+
+State classify(int adc, State cur) {
+  // Step up immediately; step down only once below threshold - HYSTERESIS.
+  if (adc >= ADC_CRITICAL) return CRITICAL;
+  if (cur == CRITICAL && adc >= ADC_CRITICAL - HYSTERESIS) return CRITICAL;
+  if (adc >= ADC_WARNING) return WARNING;
+  if (cur == WARNING && adc >= ADC_WARNING - HYSTERESIS) return WARNING;
+  return NORMAL;
+}
+
+void setState(State next, int adc, const char *source, unsigned long now) {
+  if (next == state) return;
+  State prev = state;
+  state = next;
+  updateOutputs(now);
+  Serial.printf("{\"type\":\"state\",\"from\":\"%s\",\"to\":\"%s\",\"adc\":%d,\"source\":\"%s\",\"fan\":%s}\n",
+                stateName(prev), stateName(next), adc, source, fanOn ? "true" : "false");
+}
+
+void feedReading(int adc, const char *source, unsigned long now) {
+  lastReadingMs = now;
+  setState(classify(adc, state), adc, source, now);
+}
+
+// ---------------------------------------------------------------- payload helpers
+
+// Pulls an integer field out of the edge JSON without a JSON library. Returns false if absent.
+bool extractInt(const char *json, const char *key, int &out) {
+  char pat[24];
+  snprintf(pat, sizeof(pat), "\"%s\":", key);
+  const char *p = strstr(json, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  if (!(*p == '-' || isdigit((unsigned char)*p))) return false;
+  out = atoi(p);
+  return true;
+}
+
+void printJsonString(const uint8_t *s, uint8_t len) {
+  Serial.print('"');
+  for (uint8_t i = 0; i < len; i++) {
+    char c = (char)s[i];
+    if (c == '"' || c == '\\') { Serial.print('\\'); Serial.print(c); }
+    else if ((uint8_t)c < 0x20 || (uint8_t)c > 0x7e) { Serial.printf("\\u%04x", (uint8_t)c); }
+    else Serial.print(c);
+  }
+  Serial.print('"');
+}
+
+bool looksLikeJsonObject(const uint8_t *s, uint8_t len) {
+  if (len < 2 || s[0] != '{' || s[len - 1] != '}') return false;
+  for (uint8_t i = 0; i < len; i++)
+    if (s[i] < 0x20 || s[i] > 0x7e) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------- main
+
+void handlePacket(unsigned long now) {
+  uint8_t buf[RH_RF95_MAX_MESSAGE_LEN + 1];
+  uint8_t len = RH_RF95_MAX_MESSAGE_LEN;
+  if (!rf95.recv(buf, &len)) return;
+  if (injection) { loraDropped++; return; }  // pot mode: ignore the edge entirely
+  rxCount++;
+  bool isJson = looksLikeJsonObject(buf, len);
+  buf[len] = '\0';
+
+  // Feed the FSM first so the rx line records the state this reading produced.
+  // Warm-up readings are ignored: the MQ-135 cold-start spike would false-trigger CRITICAL.
+  int adc, period;
+  if (isJson && extractInt((char *)buf, "period_s", period) && period > 0) edgePeriodS = period;
+  if (isJson && !strstr((char *)buf, "\"status\":\"warmup\"") &&
+      extractInt((char *)buf, "raw_adc", adc)) {
+    feedReading(adc, "lora", now);
+  } else if (isJson) {
+    lastReadingMs = now;  // link is alive even if this reading isn't usable
+  }
+
+  Serial.printf("{\"type\":\"rx\",\"rx_ms\":%lu,\"rssi\":%d,\"snr\":%d,\"len\":%u,\"state\":\"%s\",\"fan\":%s,",
+                now, rf95.lastRssi(), rf95.lastSNR(), len, stateName(state), fanOn ? "true" : "false");
+  if (isJson) { Serial.print("\"payload\":"); Serial.write(buf, len); }
+  else        { Serial.print("\"payload_raw\":"); printJsonString(buf, len); }
+  Serial.println('}');
+}
+
+// One simulated reading from the pot, shaped like an edge packet so the PC logs/shows it the
+// same way (flagged "simulated":true and node "POT" so it can't be mistaken for real data).
+void simulatePotReading(unsigned long now) {
+  long raw = 0;
+  for (int i = 0; i < 8; i++) raw += analogRead(PIN_POT);  // average out ESP32 ADC noise
+  int adc = (int)((raw / 8) * POT_SIM_MAX / 4095);
+  feedReading(adc, "pot", now);
+  if (now - lastPotPrint < POT_PRINT_MS) return;
+  lastPotPrint = now;
+  Serial.printf("{\"type\":\"rx\",\"simulated\":true,\"rx_ms\":%lu,\"state\":\"%s\",\"fan\":%s,"
+                "\"payload\":{\"node\":\"POT\",\"seq\":%lu,\"raw_adc\":%d,\"voltage\":%.3f,\"status\":\"ok\"}}\n",
+                now, stateName(state), fanOn ? "true" : "false", potSeq++, adc, adc * 5.0 / 1023.0);
+}
+
+void handleButton(unsigned long now) {
+  int b = digitalRead(PIN_BTN1);
+  if (b != lastBtn) { lastBtn = b; btnChangedAt = now; }
+  if (now - btnChangedAt > DEBOUNCE_MS && b != btnStable) {
+    btnStable = b;
+    if (b == LOW) {
+      injection = !injection;
+      Serial.printf("{\"type\":\"mode\",\"injection\":%s}\n", injection ? "true" : "false");
+      if (injection) lastPotSample = lastPotPrint = now - POT_PRINT_MS;  // print one right away
+      else lastReadingMs = now;                           // give LoRa a fresh timeout window
+    }
+  }
+}
+
+const char *resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "power_on";
+    case ESP_RST_EXT:      return "external_pin";
+    case ESP_RST_SW:       return "software";
+    case ESP_RST_PANIC:    return "panic_crash";
+    case ESP_RST_INT_WDT:  return "interrupt_watchdog";
+    case ESP_RST_TASK_WDT: return "task_watchdog";
+    case ESP_RST_WDT:      return "other_watchdog";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_DEEPSLEEP:return "deep_sleep";
+    default:               return "unknown";
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_OLED_CS, OUTPUT); digitalWrite(PIN_OLED_CS, HIGH);
+  pinMode(PIN_LED_RED, OUTPUT); pinMode(PIN_LED_YEL, OUTPUT); pinMode(PIN_LED_GRN, OUTPUT);
+  pinMode(PIN_FAN, OUTPUT);     digitalWrite(PIN_FAN, LOW);
+  pinMode(PIN_BTN1, INPUT_PULLUP);
+  delay(300);
+
+  pinMode(PIN_LORA_RST, OUTPUT);
+  digitalWrite(PIN_LORA_RST, LOW);  delay(10);
+  digitalWrite(PIN_LORA_RST, HIGH); delay(10);
+
+  loraOk = rf95.init() && rf95.setFrequency(LORA_FREQ_MHZ);
+  Serial.printf("{\"type\":\"boot\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,\"adc_warning\":%d,\"adc_critical\":%d}\n",
+                resetReasonName(esp_reset_reason()), loraOk ? "true" : "false", LORA_FREQ_MHZ,
+                ADC_WARNING, ADC_CRITICAL);
+  if (loraOk) rf95.setModeRx();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  if (loraOk && rf95.available()) handlePacket(now);
+  handleButton(now);
+
+  if (injection && now - lastPotSample >= POT_SAMPLE_MS) {
+    lastPotSample = now;
+    simulatePotReading(now);
+  }
+
+  unsigned long linkTimeoutMs = (injection ? DEFAULT_PERIOD_S : edgePeriodS * 3 + 5) * 1000UL;
+  if (state != NO_DATA && now - lastReadingMs > linkTimeoutMs) {
+    setState(NO_DATA, -1, "timeout", now);
+  }
+
+  updateOutputs(now);
+
+  if (now - lastHeartbeat >= HEARTBEAT_MS) {
+    lastHeartbeat = now;
+    Serial.printf("{\"type\":\"heartbeat\",\"uptime_ms\":%lu,\"lora_ok\":%s,\"rx_count\":%lu,"
+                  "\"state\":\"%s\",\"fan\":%s,\"injection\":%s,\"lora_dropped\":%lu}\n",
+                  now, loraOk ? "true" : "false", rxCount, stateName(state),
+                  fanOn ? "true" : "false", injection ? "true" : "false", loraDropped);
+  }
+}

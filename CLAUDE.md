@@ -1,0 +1,99 @@
+# Smart Cleanroom Environmental Guard & Automated Vent System (IoT Group 15)
+
+Unattended IoT air-quality monitor + automated ventilation. Must run **72+ continuous hours** without intervention.
+Use case: pharma/semiconductor cleanroom — detect VOC/gas spikes, switch on vent fan, alert facility staff before batch contamination.
+
+Safe testing only: isopropyl alcohol vapor and potentiometer signal injection. No open flames or smoke.
+
+## Architecture (three tiers)
+
+1. **Edge sensor node** — Arduino Uno R3, MQ-135, RFM95W LoRa TX, 10,000 mAh 5V USB power bank.
+2. **Base station / actuator** — ESP32 Dev Module, RFM95W LoRa RX, OLED, LEDs, buzzer, relay-driven fan. USB/wall powered.
+3. **PC host logger + dashboard** — Python, reads JSON lines from ESP32 USB serial, live graphs, hourly log files.
+
+Radio: 915 MHz LoRa point-to-point (RadioHead `RH_RF95`). Packet format: `NODE:01,GAS:xxxx`.
+
+## 1. Edge node (Arduino Uno R3, 5V logic) — wired
+
+Power: power bank → Uno USB-B; Uno 5V/GND feed the breadboard rails. (Replaced an earlier 9V battery; a 9V only lasts ~6–9 h.)
+
+### MQ-135 (Ximimark Flying Fish module) + 2N2222 low-side heater switch
+| From | To |
+|---|---|
+| MQ-135 VCC | +5V rail |
+| MQ-135 AO | A0 |
+| MQ-135 DO | not connected |
+| MQ-135 GND | 2N2222 collector (right pin, flat face toward viewer) |
+| 2N2222 base (middle) | 1 kΩ → **D7** (HIGH = heater on, LOW = off) |
+| 2N2222 emitter (left) | GND rail |
+
+### Adafruit RFM95W breakout (915 MHz, SPI)
+| RFM95W | Uno |
+|---|---|
+| VIN | +5V rail |
+| GND | GND rail |
+| SCK | D13 |
+| MISO | D12 |
+| MOSI | D11 |
+| CS | D10 |
+| RST | D9 |
+| G0 (DIO0/IRQ) | D2 |
+
+### Edge firmware behaviour (Arduino C++, `RH_RF95` + `LowPower`)
+- **NORMAL:** every 5 min cycle → D7 HIGH, 60 s heater warm-up → read A0 → transmit `NODE:01,GAS:xxxx` → `rf95.sleep()`, D7 LOW → Uno `POWER_DOWN` for 240 s. Budget: ~63 mA average, ~95 h on ~6,000 mAh usable.
+- **ALERT (WARNING / CRITICAL):** keep D7 HIGH continuously, transmit every 5 s (~197 mA) until readings return to normal.
+
+### Hardware notes to keep in mind
+- `LowPower.powerDown` maxes out at `SLEEP_8S`; 240 s = 30 × 8 s loop.
+- Uno board itself (USB-serial chip, regulator, power LED) still draws tens of mA in POWER_DOWN, so sleep savings come mostly from the heater being off.
+- Many USB power banks auto-shut-off when load falls below ~50–100 mA. Verify the bank stays on through the 4-min sleep before the 72 h run.
+- With low-side switching, the module's GND sits at the transistor's Vce(sat) (~0.1–0.2 V) above true ground, so A0 readings carry a small offset. Fine for threshold detection; calibrate thresholds with the heater on.
+- MQ-135 readings drift during warm-up; only trust A0 after the 60 s warm-up.
+- Measured 2026-11-16: cold start A0 spikes 364→780+ in the first ~20 s, then settles; a hot sensor in room air reads A0≈60 (≈0.3 V, Rs≈16 kΩ with ~1 kΩ RL). Heater off → A0=1023 (module GND floating). The 60 s warm-up in the 5-min cycle may still be inside the cold-start transient — measure before relying on it.
+
+## 2. Base station (ESP32 Dev Module) — peripherals verified, firmware in progress
+
+| Function | Pin(s) |
+|---|---|
+| LED red / yellow / green | D2 / D4 / D15 |
+| Passive piezo buzzer | D27 |
+| Fan relay (SONGLE SRD-05VDC-SL-C via 2N2222 + 1 kΩ), 5V mini fan | D12 |
+| OLED 128x64 SPI: SCK · MOSI · CS · DC · RES | D18 · D23 · D5 · D16 · D17 |
+| LoRa RFM95W: MISO · CS · RST · G0 | D19 · D14 · D26 · D25 (SCK D18 / MOSI D23 shared SPI bus) |
+| Buttons (available) | D32 / D33 |
+| Potentiometer wiper (signal injection for testing) | D34 |
+| I²C SDA · SCL (unused so far) | D21 · D22 |
+
+Also on board: 470 µF 16 V capacitor. Not used: ATECC, servo, MPU-6050, BMP.
+
+Behaviour: receive LoRa packets, non-blocking FSM (`NORMAL` / `WARNING` / `CRITICAL`) driving LEDs, buzzer patterns, fan relay and OLED status; stream structured JSON lines over USB serial.
+
+## 3. PC host logger
+
+Python: ingest JSON lines from serial, live gas graph + vent toggle events, persist logs partitioned by hour: `logs/hour_00/readings.json` … `logs/hour_71/readings.json`.
+
+## Repo layout / how to run
+
+- `edge-node/` — PlatformIO, Uno. One `src/<name>/` folder + matching `[env:<name>]` per firmware version; shared code (pins, MQ model, self-test, LoRa init, payload) in `include/edge_common.h`. Default env is `slice`.
+  - `slice` (`src/slice/`, `pio run -d edge-node -e slice -t upload`): the vertical-slice firmware, kept permanently as the "both boards on USB, constant readings" reference/bench build. Boot self-test of MQ wiring, heater always on, JSON over LoRa every 10 s, `#` debug lines on USB. Not the deployment firmware.
+  - `regular` (`src/regular/`, `pio run -d edge-node -e regular -t upload`): battery firmware, placeholder 5-min cycle until step 0 below: heater on 60 s → one reading → `rf95.sleep()` + D7 LOW → `POWER_DOWN` 30×8 s. Measured cycle ≈ 307 s (8 s WDT runs long). R0 calibrated from the first warm-up. No ALERT fast-transmit yet.
+- `base-station/` — PlatformIO, ESP32. LoRa RX → FSM on edge `raw_adc` (WARNING ≥150, CRITICAL ≥300, 20-count hysteresis, warm-up packets ignored) → LEDs (green/yellow/red; yellow blinking = NO_DATA, no packet for 3 × the edge's `period_s` + 5 s) + fan relay (on in WARNING/CRITICAL, stays on `FAN_OFF_DELAY_MS` = 5 s after the alarm clears — demo value, raise to ~30 s for deployment). Boot line reports `reset_reason`. JSON lines on USB: `rx` (with state/fan), `state`, `fan`, `mode`, `heartbeat`. Button 1 (D32) toggles pot (D34) injection: LoRa packets are dropped (counted as `lora_dropped`) and full pot turn maps to 0–450 (even thirds NORMAL/WARNING/CRITICAL), FSM fed every 100 ms, simulated reading printed every 1 s (`"simulated":true`, node `POT`). Thresholds are placeholders until the IPA test; buzzer/OLED not yet wired into firmware.
+- `host/logger.py` — `host/.venv/bin/python host/logger.py` (auto-detects ESP32 CP2102; `--port /dev/cu.usbmodem…` reads the Uno directly for debugging). Logs to `logs/run_<start>/hour_NN/{readings,events}.json` (JSON lines, raw line + PC UTC timestamp, fsync'd).
+- Payload (edge → air): `{"node":"01","seq":N,"uptime_s":N,"period_s":10|300,"raw_adc":N,"voltage":V,"rs_r0_ratio":R|null,"ppm_co2_est":P|null,"status":"warmup"|"ok"}`. Timestamp is added by the PC (Uno has no RTC). Replaces the old `NODE:01,GAS:xxxx` format.
+
+## Status
+
+Done: architecture, power budget, STRIDE threat model (LoRa P2P + local JSON logging), safe test plan, ESP32 peripheral checks, edge node wiring. MQ-135 verified working (2026-11-16). Edge RFM95W inits OK. Host logger works.
+
+Vertical slice verified end-to-end 2026-11-16: Uno → LoRa (RSSI ≈ −38 dBm, SNR ≈ 9 on the desk) → ESP32 → logger.py → terminal + hourly logs. (ESP32 RFM95W had a wiring fault that was fixed.)
+
+Next:
+0. **Measure MQ-135 warm-up / cool-down and current draw, then recalculate 72 h feasibility** (run the Uno directly on USB with `logger.py --port …` to get A0 every 2 s from the `#` lines in `events.json`):
+   - A. Cold-start curve: sensor off ≥1 h, boot, log 30 min → time until A0 stays within ±2 counts for 60 s (t_cold).
+   - B. Re-warm vs off-time: heater off 1/2/4/8/15 min, back on, time to settle again (A0 reads 1023 while off, so cooling is measured indirectly). Decides the real warm-up per 5-min cycle.
+   - C. Current: inline USB mAh meter between power bank and Uno; per-state current (heater on, TX, sleep) and mAh over 1 h of the real duty cycle × 72.
+   - D. Power bank: usable mAh at 5 V and whether it auto-shuts-off during the low-current sleep.
+   - Budget: `I_avg = I_base + I_heater·t_heat/T_cycle + I_tx·t_tx/T_cycle`; 72 h on ~6,000 mAh needs I_avg ≤ ~83 mA (heater always on ≈ 200 mA ≈ 30 h).
+1. Tune `regular` (interval, warm-up, ALERT fast-transmit) from step 0's numbers.
+2. Fix base-station resets when the fan relay closes (logged `reset_reason: power_on` = supply collapse): flyback diodes on relay coil + motor, 470 µF on the 5 V rail, or a separate fan supply.
+3. Calibrate WARNING/CRITICAL thresholds with the IPA test; add buzzer + OLED; then start the 72 h unattended test.
