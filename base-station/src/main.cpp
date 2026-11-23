@@ -40,11 +40,13 @@ const uint8_t PIN_FAN      = 12;   // HIGH = relay on = fan spinning
 const uint8_t PIN_BTN1     = 32;   // active LOW
 const uint8_t PIN_POT      = 34;
 
-// ---- Thresholds on edge raw_adc (Uno 10-bit, 0-1023). Clean warm air reads ~50-60. ----
-// Gas (e.g. IPA vapour) lowers Rs, which RAISES raw_adc. Tune these after the IPA test.
-const int ADC_WARNING  = 150;
-const int ADC_CRITICAL = 300;
-const int HYSTERESIS   = 20;       // must drop this far below a threshold to step down
+// ---- Thresholds on edge raw_adc (Uno 10-bit, 0-1023). Clean warm air reads ~40-55. ----
+// Gas (e.g. IPA vapour) lowers Rs, which RAISES raw_adc. ADC_WARNING must match ADC_ALERT in
+// edge-node/src/regular/main.cpp (the edge starts its fast-transmit alert at the same value).
+const int ADC_WARNING  = 100;
+const int ADC_CRITICAL = 250;
+const int HYSTERESIS   = 0;        // 0: state drops the moment a reading is below the threshold
+                                   // (the fan then still holds FAN_OFF_DELAY_MS)
 
 // ---- Timing ----
 const float         LORA_FREQ_MHZ   = 915.0;

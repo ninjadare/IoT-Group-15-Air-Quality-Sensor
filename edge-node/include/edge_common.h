@@ -42,6 +42,7 @@ RH_RF95 rf95(PIN_LORA_CS, PIN_LORA_IRQ);
 bool     loraOk = false;
 float    r0Kohm = -1.0;                // < 0 until calibrated
 uint32_t seq = 0;
+uint16_t reportPeriodS = PERIOD_S;     // period_s put in the payload; regular build lowers it during ALERT
 uint32_t sleptS = 0;                   // millis() stops in POWER_DOWN; add slept time back
 
 // ---------------------------------------------------------------- sensor helpers
@@ -128,12 +129,13 @@ void buildPayload(char *buf, size_t len, int adc, float v, bool warm) {
   snprintf(buf, len,
            "{\"node\":\"01\",\"seq\":%lu,\"uptime_s\":%lu,\"period_s\":%u,\"raw_adc\":%d,\"voltage\":%s,"
            "\"rs_r0_ratio\":%s,\"ppm_co2_est\":%s,\"status\":\"%s\"}",
-           (unsigned long)seq, (unsigned long)uptimeS(), PERIOD_S, adc, vStr, ratioStr, ppmStr,
+           (unsigned long)seq, (unsigned long)uptimeS(), reportPeriodS, adc, vStr, ratioStr, ppmStr,
            warm ? "ok" : "warmup");
 }
 
-void sendReading(bool warm) {
-  int adc = readAdcAvg();
+// Returns the raw ADC value sent. adcOverride >= 0 sends that value instead of taking a new reading.
+int sendReading(bool warm, int adcOverride = -1) {
+  int adc = adcOverride >= 0 ? adcOverride : readAdcAvg();
   char payload[200];
   buildPayload(payload, sizeof(payload), adc, adcToVolts(adc), warm);
   Serial.println(payload);
@@ -143,4 +145,5 @@ void sendReading(bool warm) {
     Serial.print(F("# sent seq=")); Serial.println(seq);
   }
   seq++;
+  return adc;
 }
