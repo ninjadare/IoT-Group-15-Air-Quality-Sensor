@@ -5,13 +5,14 @@
 //   {"node":"01","seq":N,"uptime_s":N,"period_s":N,"raw_adc":N,"voltage":V,
 //    "rs_r0_ratio":R|null,"ppm_co2_est":P|null,"status":"warmup"|"ok"}
 // period_s tells the base station how often to expect packets (for its link-lost timeout).
-// Lines on USB serial starting with '#' are diagnostics; lines starting with '{' are the exact
-// payload that went over the air.
+// Lines on USB serial starting with '#' are diagnostics; lines starting with '{' are the
+// plaintext of the payload. Over the air it is encrypted + authenticated (see edge_security.h).
 
 #pragma once
 #include <Arduino.h>
 #include <SPI.h>
 #include <RH_RF95.h>
+#include "edge_security.h"
 
 // ---- Pins (see CLAUDE.md) ----
 const uint8_t PIN_MQ_AO     = A0;
@@ -134,15 +135,21 @@ void buildPayload(char *buf, size_t len, int adc, float v, bool warm) {
 }
 
 // Returns the raw ADC value sent. adcOverride >= 0 sends that value instead of taking a new reading.
+// The packet goes out only if the node is keyed (encrypted + authenticated, see edge_security.h).
 int sendReading(bool warm, int adcOverride = -1) {
   int adc = adcOverride >= 0 ? adcOverride : readAdcAvg();
-  char payload[200];
-  buildPayload(payload, sizeof(payload), adc, adcToVolts(adc), warm);
+  uint8_t pkt[HDR_LEN + 200 + TAG_LEN];
+  char *payload = (char *)pkt + HDR_LEN;
+  buildPayload(payload, 200, adc, adcToVolts(adc), warm);
   Serial.println(payload);
-  if (loraOk) {
-    rf95.send((uint8_t *)payload, strlen(payload));
+  if (!keyed) {
+    Serial.println(F("# NOT KEYED: packet not sent"));
+  } else if (loraOk) {
+    uint8_t len = sealPacket(pkt, strlen(payload), seq);
+    rf95.send(pkt, len);
     rf95.waitPacketSent();
-    Serial.print(F("# sent seq=")); Serial.println(seq);
+    Serial.print(F("# sent seq=")); Serial.print(seq);
+    Serial.print(F(" len=")); Serial.println(len);
   }
   seq++;
   return adc;

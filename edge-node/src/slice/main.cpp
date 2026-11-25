@@ -14,6 +14,7 @@ const unsigned long TX_PERIOD_MS = PERIOD_S * 1000UL;
 
 void setup() {
   Serial.begin(115200);
+  securityBegin();  // key window + boot counter (edge_security.h)
   pinMode(PIN_HEATER, OUTPUT);
   digitalWrite(PIN_HEATER, LOW);
   delay(200);

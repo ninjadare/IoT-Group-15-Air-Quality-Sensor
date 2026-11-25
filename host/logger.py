@@ -11,12 +11,18 @@ NN is hours since the run started (hour_00 ... hour_71 for the 72 h test). Every
 the exact serial line ("raw") plus the PC receive time, and is fsync'd immediately, so the
 log is a record of what the server actually received (STRIDE "R" mitigation).
 
+Tamper evidence: every record carries "prev_hash" = SHA-256 of the previous record line of the
+same file kind (readings / events), chained across the hour folders. Editing, inserting or
+deleting a line breaks the chain; host/verify_logs.py finds the first broken line and also
+checks the ATECC608A signatures ({"type":"sig"} lines) once the chip is provisioned.
+
 Usage:
     host/.venv/bin/python host/logger.py                 # auto-detect the ESP32 (CP2102)
     host/.venv/bin/python host/logger.py --port /dev/cu.usbmodem2101   # read the Uno directly (debug)
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -57,13 +63,21 @@ class HourlyLog:
         self.start = time.time()
         self.dir = root / f"run_{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         self.dir.mkdir(parents=True, exist_ok=True)
+        self.prev = {}  # kind -> SHA-256 hex of the last line written
+
+    @staticmethod
+    def genesis(run_name: str, kind: str) -> str:
+        return hashlib.sha256(f"{run_name}/{kind}".encode()).hexdigest()
 
     def write(self, kind: str, record: dict):
         hour = int((time.time() - self.start) // 3600)
         d = self.dir / f"hour_{hour:02d}"
         d.mkdir(exist_ok=True)
+        record = {**record, "prev_hash": self.prev.get(kind) or self.genesis(self.dir.name, kind)}
+        line = json.dumps(record, separators=(",", ":"))
+        self.prev[kind] = hashlib.sha256(line.encode()).hexdigest()
         with open(d / f"{kind}.json", "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+            f.write(line + "\n")
             f.flush()
             os.fsync(f.fileno())
 
@@ -79,7 +93,7 @@ def classify(msg):
                                 "base_state": msg.get("state"), "fan": msg.get("fan"),
                                 **({"simulated": True} if msg.get("simulated") else {})}
         return "readings", None  # malformed payload: still logged as a reading attempt
-    if "node" in msg:  # edge JSON read straight off the Uno's USB (debug mode)
+    if "node" in msg and "type" not in msg:  # edge JSON read straight off the Uno's USB (debug mode)
         return "readings", msg
     return "events", None
 
@@ -100,7 +114,7 @@ def show_reading(ts, r, last_seq):
         elif missed < 0:
             gap = f"  {YEL}seq reset (edge rebooted?){RST}"
     last_seq[r.get("node")] = seq
-    rf = f"  rssi {r['rssi']} dBm snr {r['snr']}" if r.get("rssi") is not None else ""
+    rf = f"  rssi {r['rssi']} dBm snr {r.get('snr')}" if r.get("rssi") is not None else ""
     if r.get("base_state"):
         sc = STATE_COLOR.get(r["base_state"], YEL)
         rf += f"  {sc}{r['base_state']}{RST} fan {'ON' if r.get('fan') else 'off'}"
@@ -161,8 +175,30 @@ def handle_line(line, log, last_seq):
     elif isinstance(msg, dict) and msg.get("type") == "heartbeat":
         lora = "LoRa OK" if msg.get("lora_ok") else f"{RED}LoRa DOWN{RST}{DIM}"
         inj = f"  POT INJECTION (LoRa dropped: {msg.get('lora_dropped', 0)})" if msg.get("injection") else ""
+        key = "" if msg.get("keyed", True) else f"  {RED}NOT KEYED (run host/provision.py){RST}{DIM}"
+        rej = sum(msg.get(k, 0) for k in ("auth_fail", "replay", "rate_limited", "malformed"))
+        rej = (f"  rejected {rej} (auth {msg.get('auth_fail')}, replay {msg.get('replay')},"
+               f" rate {msg.get('rate_limited')}, malformed {msg.get('malformed')})") if rej else ""
         print(f"{DIM}{ts[11:19]}  base station alive  {lora}  rx_count {msg.get('rx_count')}"
-              f"  {msg.get('state')}  fan {'ON' if msg.get('fan') else 'off'}{inj}{RST}", flush=True)
+              f"  {msg.get('state')}  fan {'ON' if msg.get('fan') else 'off'}{inj}{key}{rej}{RST}", flush=True)
+    elif isinstance(msg, dict) and msg.get("type") == "reject":
+        extra = f" node {msg['node']} boot {msg.get('boot')} seq {msg.get('seq')}" if "node" in msg else ""
+        print(f"{RED}{ts[11:19]}  REJECTED packet: {msg.get('reason')}  ({msg.get('len')} B, rssi {msg.get('rssi')}{extra}){RST}", flush=True)
+    elif isinstance(msg, dict) and msg.get("type") == "alert":
+        print(f"{BOLD}{RED}{ts[11:19]}  SECURITY ALERT: {msg.get('reason')}  ({msg.get('rejects_in_window')} rejects in {msg.get('window_s')} s){RST}", flush=True)
+    elif isinstance(msg, dict) and msg.get("type") == "pubkey":
+        print(f"{BOLD}{ts[11:19]}  ATECC608A signing key {msg.get('pubkey', '')[:16]}...  (serial {msg.get('atecc_serial')}){RST}", flush=True)
+    elif isinstance(msg, dict) and msg.get("type") == "key":
+        print(f"{BOLD}{ts[11:19]}  link key: {msg.get('result')}  fp {msg.get('key_fp')}{RST}", flush=True)
+    elif isinstance(msg, dict) and msg.get("type") == "sig":
+        pass  # signature of the previous line; logged, checked by verify_logs.py
+    elif isinstance(msg, dict) and msg.get("type") == "boot":
+        a = msg.get("atecc") or {}
+        sig = ("signing ON" if a.get("signing") else
+               f"ATECC {a.get('serial')} not provisioned, logs unsigned" if a.get("found") else "no ATECC")
+        key = f"key {msg.get('key_fp')}" if msg.get("keyed") else f"{RED}NOT KEYED{RST}{BOLD}"
+        print(f"{BOLD}{ts[11:19]}  BASE STATION BOOT fw {msg.get('fw')} ({msg.get('build')})  reset {msg.get('reset_reason')}"
+              f"  {key}  {sig}{RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "state":
         sc = STATE_COLOR.get(msg.get("to"), YEL)
         print(f"{BOLD}{ts[11:19]}  STATE {msg.get('from')} -> {sc}{msg.get('to')}{RST}{BOLD}"

@@ -15,18 +15,28 @@
 // The fan keeps running FAN_OFF_DELAY_MS after the alarm clears, so the relay doesn't chatter
 // around a threshold.
 //
-// Test mode: press button 1 (D32) to toggle potentiometer injection (D34). While on, LoRa
+// Security (docs/security.md): every LoRa packet must decrypt + authenticate with the
+// provisioned AES-128 key (EAX), be newer than the last one from that node (replay window in
+// NVS) and arrive >= 4 s after the last accepted one (rate limit). Anything else is dropped
+// before parsing and logged as {"type":"reject","reason":...}; > 20 rejects in 60 s logs
+// {"type":"alert","reason":"rf_flood"} and fast-blinks the yellow LED. Key provisioning:
+// include/guard_security.h. Log signing by the ATECC608A once provisioned: include/guard_atecc.h.
+//
+// Test mode (env `demo` only, -D DEMO_INJECTION; compiled out of the deployment env `esp32dev`):
+// press button 1 (D32) to toggle potentiometer injection (D34). While on, LoRa
 // packets are received and DROPPED (counted in the heartbeat as lora_dropped), and the pot
 // drives the FSM instead. The pot's full turn maps to 0..POT_SIM_MAX so the travel splits into
 // even thirds: NORMAL | WARNING | CRITICAL. The FSM is fed every 100 ms (snappy), and a
 // simulated reading is printed every second:
 //   {"type":"rx","simulated":true,...,"payload":{"node":"POT","seq":N,"raw_adc":N,"status":"ok"}}
-// No buzzer / OLED / crypto yet.
+// No buzzer / OLED yet.
 
 #include <Arduino.h>
 #include <SPI.h>
 #include <RH_RF95.h>
 #include <esp_system.h>
+#include "guard_security.h"
+#include "guard_atecc.h"
 
 // ---- Pins ----
 const uint8_t PIN_LORA_CS  = 14;
@@ -89,13 +99,17 @@ void setFan(bool on, unsigned long now) {
   if (on == fanOn) return;
   fanOn = on;
   digitalWrite(PIN_FAN, on ? HIGH : LOW);
-  Serial.printf("{\"type\":\"fan\",\"fan\":%s,\"ms\":%lu}\n", on ? "true" : "false", now);
+  char line[64];
+  snprintf(line, sizeof(line), "{\"type\":\"fan\",\"fan\":%s,\"ms\":%lu}", on ? "true" : "false", now);
+  emitLine(line);
 }
 
 void updateOutputs(unsigned long now) {
   bool blink = (now / BLINK_MS) % 2;
   digitalWrite(PIN_LED_GRN, state == NORMAL);
-  digitalWrite(PIN_LED_YEL, state == WARNING || (state == NO_DATA && blink));
+  bool flood = (long)(floodShowUntil - now) > 0;
+  bool fastBlink = (now / 100) % 2;
+  digitalWrite(PIN_LED_YEL, flood ? fastBlink : (state == WARNING || (state == NO_DATA && blink)));
   digitalWrite(PIN_LED_RED, state == CRITICAL);
   // Fan runs during an alarm and for FAN_OFF_DELAY_MS after it clears, however long the alarm
   // lasted. NO_DATA leaves the fan as it is, so a link lost mid-alarm keeps venting.
@@ -119,8 +133,10 @@ void setState(State next, int adc, const char *source, unsigned long now) {
   State prev = state;
   state = next;
   updateOutputs(now);
-  Serial.printf("{\"type\":\"state\",\"from\":\"%s\",\"to\":\"%s\",\"adc\":%d,\"source\":\"%s\",\"fan\":%s}\n",
-                stateName(prev), stateName(next), adc, source, fanOn ? "true" : "false");
+  char line[128];
+  snprintf(line, sizeof(line), "{\"type\":\"state\",\"from\":\"%s\",\"to\":\"%s\",\"adc\":%d,\"source\":\"%s\",\"fan\":%s}",
+           stateName(prev), stateName(next), adc, source, fanOn ? "true" : "false");
+  emitLine(line);
 }
 
 void feedReading(int adc, const char *source, unsigned long now) {
@@ -142,53 +158,70 @@ bool extractInt(const char *json, const char *key, int &out) {
   return true;
 }
 
-void printJsonString(const uint8_t *s, uint8_t len) {
-  Serial.print('"');
-  for (uint8_t i = 0; i < len; i++) {
-    char c = (char)s[i];
-    if (c == '"' || c == '\\') { Serial.print('\\'); Serial.print(c); }
-    else if ((uint8_t)c < 0x20 || (uint8_t)c > 0x7e) { Serial.printf("\\u%04x", (uint8_t)c); }
-    else Serial.print(c);
-  }
-  Serial.print('"');
-}
-
-bool looksLikeJsonObject(const uint8_t *s, uint8_t len) {
+bool looksLikeJsonObject(const char *s, size_t len) {
   if (len < 2 || s[0] != '{' || s[len - 1] != '}') return false;
-  for (uint8_t i = 0; i < len; i++)
-    if (s[i] < 0x20 || s[i] > 0x7e) return false;
+  for (size_t i = 0; i < len; i++)
+    if ((uint8_t)s[i] < 0x20 || (uint8_t)s[i] > 0x7e) return false;
   return true;
 }
 
 // ---------------------------------------------------------------- main
 
+void logReject(Verdict v, uint8_t len, uint8_t node, uint32_t boot, uint32_t pseq, unsigned long now) {
+  bool flood = countReject(v, now);
+  char line[200];
+  if (v == PKT_REPLAY || v == PKT_RATE)
+    snprintf(line, sizeof(line), "{\"type\":\"reject\",\"reason\":\"%s\",\"rx_ms\":%lu,\"rssi\":%d,\"len\":%u,\"node\":%u,\"boot\":%lu,\"seq\":%lu}",
+             verdictName(v), now, rf95.lastRssi(), len, node, (unsigned long)boot, (unsigned long)pseq);
+  else
+    snprintf(line, sizeof(line), "{\"type\":\"reject\",\"reason\":\"%s\",\"rx_ms\":%lu,\"rssi\":%d,\"len\":%u}",
+             verdictName(v), now, rf95.lastRssi(), len);
+  emitLine(line);
+  if (flood) {
+    snprintf(line, sizeof(line), "{\"type\":\"alert\",\"reason\":\"rf_flood\",\"rejects_in_window\":%lu,\"window_s\":%lu}",
+             (unsigned long)floodWindowCount, FLOOD_WINDOW_MS / 1000);
+    emitLine(line);
+  }
+}
+
 void handlePacket(unsigned long now) {
-  uint8_t buf[RH_RF95_MAX_MESSAGE_LEN + 1];
-  uint8_t len = RH_RF95_MAX_MESSAGE_LEN;
+  uint8_t buf[RH_RF95_MAX_MESSAGE_LEN];
+  uint8_t len = sizeof(buf);
   if (!rf95.recv(buf, &len)) return;
+#ifdef DEMO_INJECTION
   if (injection) { loraDropped++; return; }  // pot mode: ignore the edge entirely
+#endif
+
+  // Authenticate before anything looks at the contents: garbage, forgeries and replays never
+  // reach the JSON parsing or the FSM.
+  char json[RH_RF95_MAX_MESSAGE_LEN + 1];
+  uint8_t node; uint32_t boot = 0, pseq = 0;
+  Verdict v = openPacket(buf, len, json, node, boot, pseq, now);
+  if (v != PKT_OK || !looksLikeJsonObject(json, strlen(json))) {
+    logReject(v == PKT_OK ? PKT_MALFORMED : v, len, node, boot, pseq, now);
+    return;
+  }
   rxCount++;
-  bool isJson = looksLikeJsonObject(buf, len);
-  buf[len] = '\0';
 
   // Feed the FSM first so the rx line records the state this reading produced.
   // Warm-up readings are ignored: the MQ-135 cold-start spike would false-trigger CRITICAL.
   int adc, period;
-  if (isJson && extractInt((char *)buf, "period_s", period) && period > 0) edgePeriodS = period;
-  if (isJson && !strstr((char *)buf, "\"status\":\"warmup\"") &&
-      extractInt((char *)buf, "raw_adc", adc)) {
+  if (extractInt(json, "period_s", period) && period > 0) edgePeriodS = period;
+  if (!strstr(json, "\"status\":\"warmup\"") && extractInt(json, "raw_adc", adc)) {
     feedReading(adc, "lora", now);
-  } else if (isJson) {
+  } else {
     lastReadingMs = now;  // link is alive even if this reading isn't usable
   }
 
-  Serial.printf("{\"type\":\"rx\",\"rx_ms\":%lu,\"rssi\":%d,\"snr\":%d,\"len\":%u,\"state\":\"%s\",\"fan\":%s,",
-                now, rf95.lastRssi(), rf95.lastSNR(), len, stateName(state), fanOn ? "true" : "false");
-  if (isJson) { Serial.print("\"payload\":"); Serial.write(buf, len); }
-  else        { Serial.print("\"payload_raw\":"); printJsonString(buf, len); }
-  Serial.println('}');
+  char line[400];
+  snprintf(line, sizeof(line),
+           "{\"type\":\"rx\",\"rx_ms\":%lu,\"rssi\":%d,\"snr\":%d,\"len\":%u,\"auth\":true,\"boot\":%lu,\"state\":\"%s\",\"fan\":%s,\"payload\":%s}",
+           now, rf95.lastRssi(), rf95.lastSNR(), len, (unsigned long)boot, stateName(state),
+           fanOn ? "true" : "false", json);
+  emitLine(line);
 }
 
+#ifdef DEMO_INJECTION
 // One simulated reading from the pot, shaped like an edge packet so the PC logs/shows it the
 // same way (flagged "simulated":true and node "POT" so it can't be mistaken for real data).
 void simulatePotReading(unsigned long now) {
@@ -198,9 +231,11 @@ void simulatePotReading(unsigned long now) {
   feedReading(adc, "pot", now);
   if (now - lastPotPrint < POT_PRINT_MS) return;
   lastPotPrint = now;
-  Serial.printf("{\"type\":\"rx\",\"simulated\":true,\"rx_ms\":%lu,\"state\":\"%s\",\"fan\":%s,"
-                "\"payload\":{\"node\":\"POT\",\"seq\":%lu,\"raw_adc\":%d,\"voltage\":%.3f,\"status\":\"ok\"}}\n",
-                now, stateName(state), fanOn ? "true" : "false", potSeq++, adc, adc * 5.0 / 1023.0);
+  char line[200];
+  snprintf(line, sizeof(line), "{\"type\":\"rx\",\"simulated\":true,\"rx_ms\":%lu,\"state\":\"%s\",\"fan\":%s,"
+           "\"payload\":{\"node\":\"POT\",\"seq\":%lu,\"raw_adc\":%d,\"voltage\":%.3f,\"status\":\"ok\"}}",
+           now, stateName(state), fanOn ? "true" : "false", (unsigned long)potSeq++, adc, adc * 5.0 / 1023.0);
+  emitLine(line);
 }
 
 void handleButton(unsigned long now) {
@@ -210,12 +245,16 @@ void handleButton(unsigned long now) {
     btnStable = b;
     if (b == LOW) {
       injection = !injection;
-      Serial.printf("{\"type\":\"mode\",\"injection\":%s}\n", injection ? "true" : "false");
+      char line[48];
+      snprintf(line, sizeof(line), "{\"type\":\"mode\",\"injection\":%s}", injection ? "true" : "false");
+      emitLine(line);
       if (injection) lastPotSample = lastPotPrint = now - POT_PRINT_MS;  // print one right away
       else lastReadingMs = now;                           // give LoRa a fresh timeout window
     }
   }
 }
+
+#endif
 
 const char *resetReasonName(esp_reset_reason_t r) {
   switch (r) {
@@ -240,14 +279,28 @@ void setup() {
   pinMode(PIN_BTN1, INPUT_PULLUP);
   delay(300);
 
+  securityBegin();   // NVS key + replay state, 3 s KEY window (host/provision.py)
+  ateccBegin();      // read-only: serial + lock status; signing only if provisioned
+
   pinMode(PIN_LORA_RST, OUTPUT);
   digitalWrite(PIN_LORA_RST, LOW);  delay(10);
   digitalWrite(PIN_LORA_RST, HIGH); delay(10);
 
   loraOk = rf95.init() && rf95.setFrequency(LORA_FREQ_MHZ);
-  Serial.printf("{\"type\":\"boot\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,\"adc_warning\":%d,\"adc_critical\":%d}\n",
-                resetReasonName(esp_reset_reason()), loraOk ? "true" : "false", LORA_FREQ_MHZ,
-                ADC_WARNING, ADC_CRITICAL);
+#ifdef DEMO_INJECTION
+  const char *build = "demo";
+#else
+  const char *build = "deploy";
+#endif
+  Serial.printf("{\"type\":\"boot\",\"fw\":\"%s\",\"build\":\"%s\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,"
+                "\"adc_warning\":%d,\"adc_critical\":%d,\"keyed\":%s,\"key_fp\":\"%s\","
+                "\"atecc\":{\"found\":%s,\"serial\":\"%s\",\"provisioned\":%s,\"signing\":%s}}\n",
+                FW_GIT, build, resetReasonName(esp_reset_reason()), loraOk ? "true" : "false", LORA_FREQ_MHZ,
+                ADC_WARNING, ADC_CRITICAL, keyed ? "true" : "false", keyFp,
+                ateccFound ? "true" : "false", ateccSerial, ateccProvisioned ? "true" : "false",
+                signing ? "true" : "false");
+  if (signing) Serial.printf("{\"type\":\"pubkey\",\"alg\":\"ES256\",\"atecc_serial\":\"%s\",\"pubkey\":\"%s\"}\n",
+                             ateccSerial, ateccPubHex);
   if (loraOk) rf95.setModeRx();
 }
 
@@ -255,12 +308,13 @@ void loop() {
   unsigned long now = millis();
 
   if (loraOk && rf95.available()) handlePacket(now);
+#ifdef DEMO_INJECTION
   handleButton(now);
-
   if (injection && now - lastPotSample >= POT_SAMPLE_MS) {
     lastPotSample = now;
     simulatePotReading(now);
   }
+#endif
 
   unsigned long linkTimeoutMs = (injection ? DEFAULT_PERIOD_S : edgePeriodS * 3 + 5) * 1000UL;
   if (state != NO_DATA && now - lastReadingMs > linkTimeoutMs) {
@@ -272,8 +326,11 @@ void loop() {
   if (now - lastHeartbeat >= HEARTBEAT_MS) {
     lastHeartbeat = now;
     Serial.printf("{\"type\":\"heartbeat\",\"uptime_ms\":%lu,\"lora_ok\":%s,\"rx_count\":%lu,"
-                  "\"state\":\"%s\",\"fan\":%s,\"injection\":%s,\"lora_dropped\":%lu}\n",
+                  "\"state\":\"%s\",\"fan\":%s,\"injection\":%s,\"lora_dropped\":%lu,\"keyed\":%s,"
+                  "\"signing\":%s,\"auth_fail\":%lu,\"replay\":%lu,\"rate_limited\":%lu,\"malformed\":%lu}\n",
                   now, loraOk ? "true" : "false", rxCount, stateName(state),
-                  fanOn ? "true" : "false", injection ? "true" : "false", loraDropped);
+                  fanOn ? "true" : "false", injection ? "true" : "false", loraDropped,
+                  keyed ? "true" : "false", signing ? "true" : "false",
+                  cntAuthFail, cntReplay, cntRate, cntMalformed);
   }
 }

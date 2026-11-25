@@ -30,6 +30,7 @@ const uint8_t  ALERT_CLEAR_READS = 3;    // consecutive readings < ADC_ALERT bef
 
 void setup() {
   Serial.begin(115200);
+  securityBegin();  // key window + boot counter (edge_security.h)
   pinMode(PIN_HEATER, OUTPUT);
   digitalWrite(PIN_HEATER, LOW);
   delay(200);

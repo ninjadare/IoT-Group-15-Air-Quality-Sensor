@@ -11,7 +11,7 @@ Safe testing only: isopropyl alcohol vapor and potentiometer signal injection. N
 2. **Base station / actuator** — ESP32 Dev Module, RFM95W LoRa RX, OLED, LEDs, buzzer, relay-driven fan. USB/wall powered.
 3. **PC host logger + dashboard** — Python, reads JSON lines from ESP32 USB serial, live graphs, hourly log files.
 
-Radio: 915 MHz LoRa point-to-point (RadioHead `RH_RF95`). Packet format: `NODE:01,GAS:xxxx`.
+Radio: 915 MHz LoRa point-to-point (RadioHead `RH_RF95`). Packets are AES-128-EAX encrypted + authenticated (see "Security" below).
 
 ## 1. Edge node (Arduino Uno R3, 5V logic) — wired
 
@@ -62,9 +62,10 @@ Power: power bank → Uno USB-B; Uno 5V/GND feed the breadboard rails. (Replaced
 | LoRa RFM95W: MISO · CS · RST · G0 | D19 · D14 · D26 · D25 (SCK D18 / MOSI D23 shared SPI bus) |
 | Buttons (available) | D32 / D33 |
 | Potentiometer wiper (signal injection for testing) | D34 |
-| I²C SDA · SCL (unused so far) | D21 · D22 |
+| Button 2 (re-key physical presence, hold at boot) | D33 |
+| I²C SDA · SCL: ATECC608A (0x60), BMP280 (0x76, unused) | D21 · D22 |
 
-Also on board: 470 µF 16 V capacitor. Not used: ATECC, servo, MPU-6050, BMP.
+Also on board: 470 µF 16 V capacitor. ATECC608A serial `012322fca289cf1cee00`, **not provisioned** (reported to staff 2026-11-24; never lock/configure it ourselves). Not used: servo, MPU-6050, BMP.
 
 Behaviour: receive LoRa packets, non-blocking FSM (`NORMAL` / `WARNING` / `CRITICAL`) driving LEDs, buzzer patterns, fan relay and OLED status; stream structured JSON lines over USB serial.
 
@@ -78,13 +79,24 @@ Python: ingest JSON lines from serial, live gas graph + vent toggle events, pers
   - `slice` (`src/slice/`, `pio run -d edge-node -e slice -t upload`): the vertical-slice firmware, kept permanently as the "both boards on USB, constant readings" reference/bench build. Boot self-test of MQ wiring, heater always on, JSON over LoRa every 10 s, `#` debug lines on USB. Not the deployment firmware.
   - `regular` (`src/regular/`, `pio run -d edge-node -e regular -t upload`): battery firmware. First warm-up after power-up 60 s (R0 calibration, ALERT not armed); every later cycle: heater on 36 s (`warmup` env: settles in ~28 s worst case, gas response within ~3–5 s of heater-on) → one reading → `rf95.sleep()` + D7 LOW → `POWER_DOWN` 33×8 s. Cycle ≈ 307 s (8 s WDT runs long). **ALERT:** A0 sampled every 1 s during warm-up; the first sample ≥ `ADC_ALERT` (100, keep equal to base-station `ADC_WARNING`) is transmitted immediately, heater stays on, packets every 5 s (`period_s`=5) until 3 consecutive readings < 100, then back to the cycle. Blind spot: heater is off during the ~264 s sleep, so worst-case detection latency ≈ one cycle.
   - `warmup` (`src/warmup/`): bench characterisation, A0 every 1 s after 1/2/4/8 min heater-off; analyse with `host/warmup_analysis.py`. `regular_ipa`: `regular` + prompt to hold alcohol at the sensor from heater-on and a 1 s `#IPA` A0 trace.
-- `base-station/` — PlatformIO, ESP32. LoRa RX → FSM on edge `raw_adc` (WARNING ≥100, CRITICAL ≥250, no hysteresis, warm-up packets ignored) → LEDs (green/yellow/red; yellow blinking = NO_DATA, no packet for 3 × the edge's `period_s` + 5 s) + fan relay (on in WARNING/CRITICAL, stays on `FAN_OFF_DELAY_MS` = 5 s after the alarm clears — demo value, raise to ~30 s for deployment). Boot line reports `reset_reason`. JSON lines on USB: `rx` (with state/fan), `state`, `fan`, `mode`, `heartbeat`. Button 1 (D32) toggles pot (D34) injection: LoRa packets are dropped (counted as `lora_dropped`) and full pot turn maps to 0–450 (even thirds NORMAL/WARNING/CRITICAL), FSM fed every 100 ms, simulated reading printed every 1 s (`"simulated":true`, node `POT`). Thresholds 100/250 set after the first IPA runs (baseline ~40–55; IPA swab 120–380) — still to be validated over repeats; buzzer/OLED not yet wired into firmware.
-- `host/logger.py` — `host/.venv/bin/python host/logger.py` (auto-detects ESP32 CP2102; `--port /dev/cu.usbmodem…` reads the Uno directly for debugging). Logs to `logs/run_<start>/hour_NN/{readings,events}.json` (JSON lines, raw line + PC UTC timestamp, fsync'd).
-- Payload (edge → air): `{"node":"01","seq":N,"uptime_s":N,"period_s":10|300,"raw_adc":N,"voltage":V,"rs_r0_ratio":R|null,"ppm_co2_est":P|null,"status":"warmup"|"ok"}`. Timestamp is added by the PC (Uno has no RTC). Replaces the old `NODE:01,GAS:xxxx` format.
+- `base-station/` — PlatformIO, ESP32. Envs: `esp32dev` (deployment, default) and `demo` (`-D DEMO_INJECTION`, adds the pot injection below). LoRa RX → authenticate (see Security) → → FSM on edge `raw_adc` (WARNING ≥100, CRITICAL ≥250, no hysteresis, warm-up packets ignored) → LEDs (green/yellow/red; yellow blinking = NO_DATA, no packet for 3 × the edge's `period_s` + 5 s) + fan relay (on in WARNING/CRITICAL, stays on `FAN_OFF_DELAY_MS` = 5 s after the alarm clears — demo value, raise to ~30 s for deployment). Boot line reports `reset_reason`. JSON lines on USB: `boot` (fw, keyed, key_fp, atecc), `key_window`, `key`, `rx` (with state/fan), `reject`, `alert`, `state`, `fan`, `mode`, `heartbeat` (+ reject counters), `pubkey`/`sig` once the ATECC is provisioned. `demo` env only: Button 1 (D32) toggles pot (D34) injection: LoRa packets are dropped (counted as `lora_dropped`) and full pot turn maps to 0–450 (even thirds NORMAL/WARNING/CRITICAL), FSM fed every 100 ms, simulated reading printed every 1 s (`"simulated":true`, node `POT`). Thresholds 100/250 set after the first IPA runs (baseline ~40–55; IPA swab 120–380) — still to be validated over repeats; buzzer/OLED not yet wired into firmware.
+- `host/logger.py` — `host/.venv/bin/python host/logger.py` (auto-detects ESP32 CP2102; `--port /dev/cu.usbmodem…` reads the Uno directly for debugging). Logs to `logs/run_<start>/hour_NN/{readings,events}.json` (JSON lines, raw line + PC UTC timestamp, `prev_hash` SHA-256 chain, fsync'd). `host/verify_logs.py [run]` checks the chain + ATECC signatures.
+- `host/provision.py` — generates a random link key and types it into both boards' 3 s boot window (ESP32 NVS ns `guard`, Uno EEPROM). `--check` compares fingerprints; `--forget` re-keys (hold ESP32 Button 2). Must be re-run only if a board's NVS/EEPROM is erased.
+- `edge-node` env `attack` — security self-test transmitter (replay, bit flip, wrong key, plaintext, garbage, flood). Never deploy.
+- `tools/fw_version.py` bakes the git commit into both firmwares (`FW_GIT`); `tools/check_secrets.sh` before every push.
+- PlatformIO CLI: `~/.platformio/penv/bin/pio` (not on PATH).
+- Payload JSON (plaintext inside the encrypted packet): `{"node":"01","seq":N,"uptime_s":N,"period_s":10|300,"raw_adc":N,"voltage":V,"rs_r0_ratio":R|null,"ppm_co2_est":P|null,"status":"warmup"|"ok"}`. Timestamp is added by the PC (Uno has no RTC).
+
+## Security (details + STRIDE table: `docs/security.md`)
+
+- Air packet v2: `'G' | 0x02 | node_id | boot_ctr u32 LE | seq u32 LE` (11 B, clear, = EAX nonce + AD) + AES-128-EAX ciphertext of the JSON + 16 B tag. `rweather/Crypto` on both sides; keep `edge-node/include/edge_security.h` and `base-station/include/guard_security.h` in sync.
+- Base checks in order: length/magic → tag → replay ((boot_ctr, seq) newer than last, persisted in NVS) → rate limit (≥ 4 s between accepted packets per node). Rejects → `{"type":"reject"}`; > 20 in 60 s → `rf_flood` alert + fast yellow blink.
+- No default key; unkeyed boards fail closed. ATECC608A: read-only; signs log lines automatically once staff provision it.
+- Verified on hardware 2026-11-24: provisioning, re-key refused without Button 2, all attack steps rejected, forged readings never reached the FSM.
 
 ## Status
 
-Done: architecture, power budget, STRIDE threat model (LoRa P2P + local JSON logging), safe test plan, ESP32 peripheral checks, edge node wiring. MQ-135 verified working (2026-11-16). Edge RFM95W inits OK. Host logger works.
+Done: architecture, power budget, STRIDE threat model + mitigations implemented (2026-11-24, `docs/security.md`), safe test plan, ESP32 peripheral checks, edge node wiring. MQ-135 verified working (2026-11-16). Edge RFM95W inits OK. Host logger works.
 
 Vertical slice verified end-to-end 2026-11-16: Uno → LoRa (RSSI ≈ −38 dBm, SNR ≈ 9 on the desk) → ESP32 → logger.py → terminal + hourly logs. (ESP32 RFM95W had a wiring fault that was fixed.)
 
