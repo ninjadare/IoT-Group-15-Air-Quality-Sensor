@@ -119,9 +119,14 @@ def show_reading(ts, r, last_seq):
         sc = STATE_COLOR.get(r["base_state"], YEL)
         rf += f"  {sc}{r['base_state']}{RST} fan {'ON' if r.get('fan') else 'off'}"
     sim = f"{YEL}SIM {RST}" if r.get("simulated") else ""
-    print(f"{ts[11:19]}  {sim}node {r.get('node','?')}  #{fmt(seq):>5}  adc {fmt(r.get('raw_adc')):>4}"
-          f"  {fmt(r.get('voltage'), '.3f')} V  Rs/R0 {fmt(r.get('rs_r0_ratio'))}"
-          f"  CO2~{fmt(r.get('ppm_co2_est'))} ppm  {color}{status}{RST}{rf}{gap}", flush=True)
+    if r.get("sensor") == "sgp41":
+        gas = (f"VOC idx {fmt(r.get('voc_index')):>3}  NOx idx {fmt(r.get('nox_index')):>3}"
+               f"  raw {fmt(r.get('sraw_voc'))}/{fmt(r.get('sraw_nox'))}")
+    else:
+        gas = (f"adc {fmt(r.get('raw_adc')):>4}  {fmt(r.get('voltage'), '.3f')} V  Rs/R0 {fmt(r.get('rs_r0_ratio'))}"
+               f"  CO2~{fmt(r.get('ppm_co2_est'))} ppm")
+    print(f"{ts[11:19]}  {sim}node {r.get('node','?')}  #{fmt(seq):>5}  {gas}  {color}{status}{RST}{rf}{gap}",
+          flush=True)
 
 
 def run(args):
@@ -202,7 +207,7 @@ def handle_line(line, log, last_seq):
     elif isinstance(msg, dict) and msg.get("type") == "state":
         sc = STATE_COLOR.get(msg.get("to"), YEL)
         print(f"{BOLD}{ts[11:19]}  STATE {msg.get('from')} -> {sc}{msg.get('to')}{RST}{BOLD}"
-              f"  (adc {msg.get('adc')}, via {msg.get('source')}){RST}", flush=True)
+              f"  ({msg.get('metric', 'adc')} {msg.get('value', msg.get('adc'))}, via {msg.get('source')}){RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "fan":
         print(f"{BOLD}{ts[11:19]}  VENT FAN {'ON' if msg.get('fan') else 'OFF'}{RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "mode":

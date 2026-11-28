@@ -1,4 +1,4 @@
-// Shared edge-node code: pins, MQ-135 model, self-test, LoRa init, JSON payload.
+// Shared MQ-135 edge-node code: pins, MQ-135 model, self-test, JSON payload (radio: edge_radio.h).
 // Included by exactly one src/<build>/main.cpp per PlatformIO env (it defines globals).
 //
 // Payload sent over LoRa by every build:
@@ -10,20 +10,11 @@
 
 #pragma once
 #include <Arduino.h>
-#include <SPI.h>
-#include <RH_RF95.h>
-#include "edge_security.h"
+#include "edge_radio.h"
 
-// ---- Pins (see CLAUDE.md) ----
+// ---- Pins (see CLAUDE.md; LoRa pins are in edge_radio.h) ----
 const uint8_t PIN_MQ_AO     = A0;
 const uint8_t PIN_HEATER    = 7;   // HIGH = 2N2222 on = MQ-135 GND connected = heater on
-const uint8_t PIN_LORA_CS   = 10;
-const uint8_t PIN_LORA_RST  = 9;
-const uint8_t PIN_LORA_IRQ  = 2;
-
-// ---- Radio ----
-const float   LORA_FREQ_MHZ = 915.0;
-const int8_t  LORA_TX_DBM   = 13;
 
 // ---- Timing ----
 const unsigned long WARMUP_MS = 60000UL;  // only trust A0 after this
@@ -38,13 +29,7 @@ const float PARA       = 116.6020682;  // ppm = PARA * (Rs/R0)^-PARB
 const float PARB       = 2.769034857;
 const float ATMO_PPM   = 400.0;
 
-RH_RF95 rf95(PIN_LORA_CS, PIN_LORA_IRQ);
-
-bool     loraOk = false;
 float    r0Kohm = -1.0;                // < 0 until calibrated
-uint32_t seq = 0;
-uint16_t reportPeriodS = PERIOD_S;     // period_s put in the payload; regular build lowers it during ALERT
-uint32_t sleptS = 0;                   // millis() stops in POWER_DOWN; add slept time back
 
 // ---------------------------------------------------------------- sensor helpers
 
@@ -67,8 +52,6 @@ void calibrateR0(float rsAir) {
   Serial.print(r0Kohm, 3); Serial.println(F(" kOhm (nominal RL)"));
 }
 
-uint32_t uptimeS() { return millis() / 1000UL + sleptS; }
-
 void selfTest() {
   Serial.println(F("# --- MQ-135 wiring self-test ---"));
   digitalWrite(PIN_HEATER, LOW);
@@ -89,26 +72,6 @@ void selfTest() {
   } else {
     Serial.println(F("# PASS: A0 responds to the heater switch. Module power LED should be lit now."));
   }
-}
-
-// ---------------------------------------------------------------- radio
-
-void initLora() {
-  pinMode(PIN_LORA_RST, OUTPUT);
-  digitalWrite(PIN_LORA_RST, LOW);  delay(10);
-  digitalWrite(PIN_LORA_RST, HIGH); delay(10);
-
-  if (!rf95.init()) {
-    Serial.println(F("# LoRa init FAILED: check RFM95W VIN/GND, SCK13 MISO12 MOSI11 CS10 RST9 G0->D2."));
-    return;
-  }
-  if (!rf95.setFrequency(LORA_FREQ_MHZ)) {
-    Serial.println(F("# LoRa setFrequency FAILED"));
-    return;
-  }
-  rf95.setTxPower(LORA_TX_DBM, false);
-  loraOk = true;
-  Serial.println(F("# LoRa OK @ 915.0 MHz"));
 }
 
 // Builds the JSON payload into buf. AVR printf has no %f, so floats go through dtostrf.
@@ -138,19 +101,9 @@ void buildPayload(char *buf, size_t len, int adc, float v, bool warm) {
 // The packet goes out only if the node is keyed (encrypted + authenticated, see edge_security.h).
 int sendReading(bool warm, int adcOverride = -1) {
   int adc = adcOverride >= 0 ? adcOverride : readAdcAvg();
-  uint8_t pkt[HDR_LEN + 200 + TAG_LEN];
+  uint8_t pkt[HDR_LEN + PAYLOAD_MAX + TAG_LEN];
   char *payload = (char *)pkt + HDR_LEN;
-  buildPayload(payload, 200, adc, adcToVolts(adc), warm);
-  Serial.println(payload);
-  if (!keyed) {
-    Serial.println(F("# NOT KEYED: packet not sent"));
-  } else if (loraOk) {
-    uint8_t len = sealPacket(pkt, strlen(payload), seq);
-    rf95.send(pkt, len);
-    rf95.waitPacketSent();
-    Serial.print(F("# sent seq=")); Serial.print(seq);
-    Serial.print(F(" len=")); Serial.println(len);
-  }
-  seq++;
+  buildPayload(payload, PAYLOAD_MAX, adc, adcToVolts(adc), warm);
+  transmitPacket(pkt);
   return adc;
 }

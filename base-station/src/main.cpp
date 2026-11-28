@@ -1,10 +1,10 @@
 // Base station — vertical-slice firmware.
 //
 // Receives LoRa packets from the edge node, runs a non-blocking NORMAL / WARNING / CRITICAL
-// state machine on the reported raw_adc, drives the LEDs + fan relay, and forwards everything
+// state machine on the reported voc_index (SGP41 edge) or raw_adc (MQ-135 edge), drives the LEDs + fan relay, and forwards everything
 // to the PC as one JSON line per event on USB serial:
 //   {"type":"rx", ..., "state":"NORMAL","fan":false,"payload":{...edge JSON...}}
-//   {"type":"state","from":"NORMAL","to":"WARNING","adc":172,"source":"lora","fan":true}
+//   {"type":"state","from":"NORMAL","to":"WARNING","metric":"voc_index","value":172,"source":"lora","fan":true}
 //   {"type":"heartbeat", ...}   every 10 s
 //
 // Outputs:  NORMAL   green solid, fan off
@@ -55,6 +55,11 @@ const uint8_t PIN_POT      = 34;
 // edge-node/src/regular/main.cpp (the edge starts its fast-transmit alert at the same value).
 const int ADC_WARNING  = 100;
 const int ADC_CRITICAL = 250;
+// ---- Thresholds on edge voc_index (SGP41, Sensirion VOC index 1-500, 100 = typical air). ----
+// Starting values; calibrate with the IPA test. VOC_WARNING must match VOC_ALERT in
+// edge-node/src/sgp/main.cpp. A packet with voc_index uses these, one with only raw_adc the ADC ones.
+const int VOC_WARNING  = 150;
+const int VOC_CRITICAL = 300;
 const int HYSTERESIS   = 0;        // 0: state drops the moment a reading is below the threshold
                                    // (the fan then still holds FAN_OFF_DELAY_MS)
 
@@ -79,7 +84,18 @@ const char *stateName(State s) {
                case CRITICAL: return "CRITICAL"; default: return "NO_DATA"; }
 }
 
-RH_RF95 rf95(PIN_LORA_CS, PIN_LORA_IRQ);
+// The radio's G0 (DIO0) line is POLLED from loop() instead of driving an interrupt. RadioHead's
+// interrupt handler reads the FIFO over SPI, and on the ESP32 SPI takes a FreeRTOS lock, which
+// must not happen inside an ISR: under the 5 s ALERT packet rate that panicked the board
+// ("assert failed: xQueueSemaphoreTake", corrupted backtrace, ~1 reset per 3 packets, 2026-11-28).
+// Built with RH_INVALID_PIN, RadioHead attaches no interrupt; G0 stays HIGH until the handler
+// clears the radio's IRQ flags, so a level check in loop() never misses a packet.
+class PolledRF95 : public RH_RF95 {
+ public:
+  PolledRF95(uint8_t cs) : RH_RF95(cs, RH_INVALID_PIN) {}
+  void poll() { if (digitalRead(PIN_LORA_IRQ) == HIGH) handleInterrupt(); }
+};
+PolledRF95 rf95(PIN_LORA_CS);
 bool loraOk = false;
 uint32_t rxCount = 0;
 
@@ -119,29 +135,34 @@ void updateOutputs(unsigned long now) {
 
 // ---------------------------------------------------------------- state machine
 
-State classify(int adc, State cur) {
+struct Metric { const char *name; int warning, critical; };
+const Metric METRIC_ADC = {"raw_adc", ADC_WARNING, ADC_CRITICAL};
+const Metric METRIC_VOC = {"voc_index", VOC_WARNING, VOC_CRITICAL};
+const Metric METRIC_NONE = {"none", 0, 0};  // state changes that aren't driven by a reading
+
+State classify(int v, const Metric &m, State cur) {
   // Step up immediately; step down only once below threshold - HYSTERESIS.
-  if (adc >= ADC_CRITICAL) return CRITICAL;
-  if (cur == CRITICAL && adc >= ADC_CRITICAL - HYSTERESIS) return CRITICAL;
-  if (adc >= ADC_WARNING) return WARNING;
-  if (cur == WARNING && adc >= ADC_WARNING - HYSTERESIS) return WARNING;
+  if (v >= m.critical) return CRITICAL;
+  if (cur == CRITICAL && v >= m.critical - HYSTERESIS) return CRITICAL;
+  if (v >= m.warning) return WARNING;
+  if (cur == WARNING && v >= m.warning - HYSTERESIS) return WARNING;
   return NORMAL;
 }
 
-void setState(State next, int adc, const char *source, unsigned long now) {
+void setState(State next, int v, const Metric &m, const char *source, unsigned long now) {
   if (next == state) return;
   State prev = state;
   state = next;
   updateOutputs(now);
-  char line[128];
-  snprintf(line, sizeof(line), "{\"type\":\"state\",\"from\":\"%s\",\"to\":\"%s\",\"adc\":%d,\"source\":\"%s\",\"fan\":%s}",
-           stateName(prev), stateName(next), adc, source, fanOn ? "true" : "false");
+  char line[160];
+  snprintf(line, sizeof(line), "{\"type\":\"state\",\"from\":\"%s\",\"to\":\"%s\",\"metric\":\"%s\",\"value\":%d,\"source\":\"%s\",\"fan\":%s}",
+           stateName(prev), stateName(next), m.name, v, source, fanOn ? "true" : "false");
   emitLine(line);
 }
 
-void feedReading(int adc, const char *source, unsigned long now) {
+void feedReading(int v, const Metric &m, const char *source, unsigned long now) {
   lastReadingMs = now;
-  setState(classify(adc, state), adc, source, now);
+  setState(classify(v, m, state), v, m, source, now);
 }
 
 // ---------------------------------------------------------------- payload helpers
@@ -204,11 +225,15 @@ void handlePacket(unsigned long now) {
   rxCount++;
 
   // Feed the FSM first so the rx line records the state this reading produced.
-  // Warm-up readings are ignored: the MQ-135 cold-start spike would false-trigger CRITICAL.
-  int adc, period;
+  // Only "status":"ok" readings feed it: warm-up readings are ignored (MQ-135 cold-start spike,
+  // SGP41 VOC index still 0), and so are SGP41 "sensor_error" packets.
+  int level, period;
   if (extractInt(json, "period_s", period) && period > 0) edgePeriodS = period;
-  if (!strstr(json, "\"status\":\"warmup\"") && extractInt(json, "raw_adc", adc)) {
-    feedReading(adc, "lora", now);
+  bool usable = strstr(json, "\"status\":\"ok\"") != nullptr;
+  if (usable && extractInt(json, "voc_index", level)) {
+    feedReading(level, METRIC_VOC, "lora", now);
+  } else if (usable && extractInt(json, "raw_adc", level)) {
+    feedReading(level, METRIC_ADC, "lora", now);
   } else {
     lastReadingMs = now;  // link is alive even if this reading isn't usable
   }
@@ -228,7 +253,7 @@ void simulatePotReading(unsigned long now) {
   long raw = 0;
   for (int i = 0; i < 8; i++) raw += analogRead(PIN_POT);  // average out ESP32 ADC noise
   int adc = (int)((raw / 8) * POT_SIM_MAX / 4095);
-  feedReading(adc, "pot", now);
+  feedReading(adc, METRIC_ADC, "pot", now);
   if (now - lastPotPrint < POT_PRINT_MS) return;
   lastPotPrint = now;
   char line[200];
@@ -286,6 +311,7 @@ void setup() {
   digitalWrite(PIN_LORA_RST, LOW);  delay(10);
   digitalWrite(PIN_LORA_RST, HIGH); delay(10);
 
+  pinMode(PIN_LORA_IRQ, INPUT);
   loraOk = rf95.init() && rf95.setFrequency(LORA_FREQ_MHZ);
 #ifdef DEMO_INJECTION
   const char *build = "demo";
@@ -293,10 +319,10 @@ void setup() {
   const char *build = "deploy";
 #endif
   Serial.printf("{\"type\":\"boot\",\"fw\":\"%s\",\"build\":\"%s\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,"
-                "\"adc_warning\":%d,\"adc_critical\":%d,\"keyed\":%s,\"key_fp\":\"%s\","
+                "\"adc_warning\":%d,\"adc_critical\":%d,\"voc_warning\":%d,\"voc_critical\":%d,\"keyed\":%s,\"key_fp\":\"%s\","
                 "\"atecc\":{\"found\":%s,\"serial\":\"%s\",\"provisioned\":%s,\"signing\":%s}}\n",
                 FW_GIT, build, resetReasonName(esp_reset_reason()), loraOk ? "true" : "false", LORA_FREQ_MHZ,
-                ADC_WARNING, ADC_CRITICAL, keyed ? "true" : "false", keyFp,
+                ADC_WARNING, ADC_CRITICAL, VOC_WARNING, VOC_CRITICAL, keyed ? "true" : "false", keyFp,
                 ateccFound ? "true" : "false", ateccSerial, ateccProvisioned ? "true" : "false",
                 signing ? "true" : "false");
   if (signing) Serial.printf("{\"type\":\"pubkey\",\"alg\":\"ES256\",\"atecc_serial\":\"%s\",\"pubkey\":\"%s\"}\n",
@@ -307,6 +333,7 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
+  if (loraOk) rf95.poll();
   if (loraOk && rf95.available()) handlePacket(now);
 #ifdef DEMO_INJECTION
   handleButton(now);
@@ -318,7 +345,7 @@ void loop() {
 
   unsigned long linkTimeoutMs = (injection ? DEFAULT_PERIOD_S : edgePeriodS * 3 + 5) * 1000UL;
   if (state != NO_DATA && now - lastReadingMs > linkTimeoutMs) {
-    setState(NO_DATA, -1, "timeout", now);
+    setState(NO_DATA, -1, METRIC_NONE, "timeout", now);
   }
 
   updateOutputs(now);
