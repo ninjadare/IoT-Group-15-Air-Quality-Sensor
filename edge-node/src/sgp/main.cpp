@@ -3,8 +3,10 @@
 //
 // The SGP41's hot plate draws ~3 mA (the MQ-135 heater ~130 mA), so there is no heater duty
 // cycle: the sensor is measured once a second, all the time, which is what Sensirion's gas index
-// algorithm needs (it adapts to the sensor's own baseline from a continuous 1 Hz signal). Between
-// samples the Uno sleeps in POWER_DOWN for 1 s (WDT), so a tick is ~1.05-1.1 s of wall time.
+// algorithm needs (it adapts to the sensor's own baseline from a continuous 1 Hz signal). The Uno
+// stays awake between samples (no POWER_DOWN): ticks are paced by millis() at exactly 1 s, ~55 mA
+// total => ~100 h on ~6,000 mAh usable, and the steady draw keeps a power bank from auto-shutting off.
+// Only the radio is put to sleep between packets.
 //
 // Boot: KEY window (edge_security.h) -> LoRa init -> SGP41 self-test + serial number -> 10 s
 // conditioning (datasheet: needed after power-up, never longer than 10 s) -> 1 Hz sampling.
@@ -23,7 +25,6 @@
 // USB: '#' lines are diagnostics (one per tick), '{' lines are the payload plaintext.
 
 #include <Arduino.h>
-#include <LowPower.h>
 // Sensirion's plain C algorithm with the state in a static struct: the Arduino wrapper classes
 // allocate it on the heap, and on the Uno's 2 KB that collided with the stack (VOC index stuck at
 // 1 on hardware while the same code on a PC responded within 3 s). Only the VOC index is
@@ -48,6 +49,7 @@ uint32_t tick = 0, lastTxTick = 0;
 bool     sentAny = false, alert = false;
 uint8_t  clearCount = 0;
 uint8_t  sgpErrors = 0;
+uint32_t nextTickMs = 0;   // millis() deadline of the next 1 Hz tick
 
 // ---------------------------------------------------------------- setup
 
@@ -81,10 +83,11 @@ void sgpBegin() {
 void setup() {
   Serial.begin(115200);
   securityBegin();  // key window + boot counter (edge_security.h)
-  Serial.println(F("# Group 15 edge node — SGP41 build (1 Hz sampling, packet every 60 s, ALERT every 5 s)"));
+  Serial.println(F("# Group 15 edge node — SGP41 build (continuous 1 Hz sampling, packet every 60 s, ALERT every 5 s)"));
   GasIndexAlgorithm_init(&vocAlgo, GasIndexAlgorithm_ALGORITHM_TYPE_VOC);
   initLora();
   sgpBegin();
+  nextTickMs = millis() + 1000UL;
 }
 
 // ---------------------------------------------------------------- loop (one tick ~= 1 s)
@@ -157,6 +160,8 @@ void loop() {
   tick++;
   Serial.flush();
   if (loraOk) rf95.sleep();           // RadioHead wakes the radio again on the next send()
-  LowPower.powerDown(SLEEP_1S, ADC_OFF, BOD_OFF);  // SGP41 keeps its hot plate on between samples
-  sleptS += 1;
+  // Fixed 1 Hz cadence (a long TX or I2C retry just shortens the wait; if we overran, resync).
+  while ((int32_t)(millis() - nextTickMs) < 0) {}
+  nextTickMs += 1000UL;
+  if ((int32_t)(millis() - nextTickMs) > 0) nextTickMs = millis() + 1000UL;
 }
