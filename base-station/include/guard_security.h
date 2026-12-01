@@ -7,6 +7,7 @@
 //                  existing key needs BUTTON 2 (D33) held during boot (physical presence).
 //   FORGET         erase key + replay state; needs BUTTON 2 held during boot.
 // The key is never printed; only its fingerprint (first 4 bytes of SHA-256).
+// The same window also takes the cloud credential commands (WIFI_SSID ..., see guard_cloud.h).
 // Without a key every packet is rejected (fails closed, LEDs show NO_DATA).
 
 #pragma once
@@ -90,8 +91,11 @@ void keyReply(const char *result) {
   Serial.printf("{\"type\":\"key\",\"result\":\"%s\",\"key_fp\":\"%s\"}\n", result, keyFp);
 }
 
+bool cloudCommand(const String &line, bool presence);   // guard_cloud.h
+
 void handleKeyCommand(String line, bool presence) {
   line.trim();
+  if (cloudCommand(line, presence)) return;
   if (line == "FORGET") {
     if (!presence) { keyReply("refused_hold_button2"); return; }
     guardPrefs.clear();
@@ -137,7 +141,7 @@ void securityBegin() {
       char c = Serial.read();
       if (c == '\r') continue;
       if (c == '\n') { handleKeyCommand(line, presence); line = ""; continue; }
-      if (line.length() < 48) line += c;
+      if (line.length() < 128) line += c;
     }
     delay(5);
   }

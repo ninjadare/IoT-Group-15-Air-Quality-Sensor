@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cleanroom Guard Dashboard</title>
+<meta name="description" content="Live and historical air-quality dashboard for the IoT Group 15 cleanroom guard, read from the cloud MQTT broker.">
+<!-- Smart Cleanroom Environmental Guard: cloud dashboard.
+     Connects straight from the browser to the EMQX broker over MQTT/WebSocket/TLS (port 8084)
+     and subscribes to iot/T15/guard/#, which the ESP32 base station publishes (see
+     base-station/include/guard_cloud.h). No server of our own: open this file anywhere.
+     Credentials are typed into the page (optionally remembered in this browser only); use a
+     subscribe-only broker user for it. Add ?demo to the URL for synthetic data. -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f4f4f2; --surface: #fcfcfb; --border: #e2e1dc;
+  --text: #0b0b0b; --text-2: #52514e; --muted: #85847e; --grid: #ecebe7;
+  --series: #2a78d6;
+  --good: #0ca30c; --warning: #fab219; --critical: #d03b3b; --nodata: #9a9992;
+  --accent: #2a78d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #111110; --surface: #1a1a19; --border: #2e2e2c;
+    --text: #f0efec; --text-2: #c3c2b7; --muted: #8d8c85; --grid: #262624;
+    --series: #3987e5; --nodata: #6f6e69; --accent: #3987e5;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111110; --surface: #1a1a19; --border: #2e2e2c;
+  --text: #f0efec; --text-2: #c3c2b7; --muted: #8d8c85; --grid: #262624;
+  --series: #3987e5; --nodata: #6f6e69; --accent: #3987e5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+h1 small { display: block; font-size: 13px; font-weight: 400; color: var(--text-2); }
+h2 { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--text-2); margin: 0 0 10px; }
+.pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border); font-size: 13px; color: var(--text-2); white-space: nowrap; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--nodata); flex: none; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; min-width: 0; }
+.grid { display: grid; gap: 12px; }
+.kpis { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 12px; }
+.two { grid-template-columns: 2fr 1fr; margin-bottom: 12px; }
+.half { grid-template-columns: 1fr 1fr; margin-bottom: 12px; }
+@media (max-width: 860px) { .two, .half { grid-template-columns: 1fr; } }
+.kpi .label { font-size: 12px; color: var(--text-2); }
+.kpi .value { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; margin-top: 2px; }
+.kpi .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.state { display: flex; align-items: center; gap: 14px; }
+.state .badge { font-size: 26px; font-weight: 700; letter-spacing: .02em; }
+.state .icon { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 22px; background: var(--nodata); }
+.chart-box { position: relative; height: 280px; }
+.chart-box.small { height: 230px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { font-size: 12px; font-weight: 600; color: var(--text-2); }
+.table-wrap { overflow-x: auto; }
+.muted { color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; color: var(--text-2); margin-top: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.stack { display: flex; height: 22px; border-radius: 6px; overflow: hidden; gap: 2px; background: var(--surface); }
+.stack div { min-width: 0; }
+#log { max-height: 300px; overflow-y: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+#log div { padding: 3px 0; border-bottom: 1px solid var(--grid); display: flex; gap: 10px; }
+#log time { color: var(--muted); flex: none; }
+#log b { font-weight: 600; flex: none; min-width: 64px; }
+form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; align-items: end; }
+label { display: grid; gap: 4px; font-size: 12px; color: var(--text-2); }
+input[type=text], input[type=password] { font: inherit; padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); min-width: 0; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+button.ghost { background: transparent; color: var(--text); border-color: var(--border); }
+#connectCard { margin-bottom: 12px; }
+#connectCard[hidden] { display: none; }
+.err { color: var(--critical); font-size: 13px; margin-top: 8px; min-height: 1em; }
+footer { margin-top: 18px; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Cleanroom Environmental Guard<small>IoT Group 15 · edge SGP41/MQ-135 → LoRa → ESP32 → MQTT cloud</small></h1>
+    <div class="pills">
+      <span class="pill"><span class="dot" id="brokerDot"></span><span id="brokerTxt">Broker: not connected</span></span>
+      <span class="pill"><span class="dot" id="devDot"></span><span id="devTxt">Base station: unknown</span></span>
+      <span class="pill" id="updTxt">No data yet</span>
+      <button class="ghost" id="settingsBtn" type="button">Connection</button>
+    </div>
+  </header>
+
+  <section class="card" id="connectCard">
+    <h2>Connect to the broker</h2>
+    <form id="connForm">
+      <label>Broker host<input type="text" id="fHost" placeholder="xxxxxxxx.ala.us-east-1.emqxsl.com" autocomplete="off" required></label>
+      <label>Username<input type="text" id="fUser" autocomplete="username" required></label>
+      <label>Password<input type="password" id="fPass" autocomplete="current-password"></label>
+      <div class="row">
+        <label class="row" style="display:flex"><input type="checkbox" id="fRemember"> Remember in this browser</label>
+      </div>
+      <div class="row"><button type="submit">Connect</button><button class="ghost" type="button" id="demoBtn">Demo data</button></div>
+    </form>
+    <div class="err" id="connErr"></div>
+    <div class="muted" style="font-size:12px">MQTT over secure WebSocket (wss, port 8084). Use a subscribe-only broker user for this page; nothing is stored unless you tick “Remember”.</div>
+  </section>
+
+  <div class="grid two">
+    <section class="card">
+      <h2>Current state</h2>
+      <div class="state">
+        <div class="icon" id="stIcon">?</div>
+        <div>
+          <div class="badge" id="stName">NO DATA</div>
+          <div class="muted" id="stSub">Waiting for the base station</div>
+        </div>
+      </div>
+      <div style="margin-top:16px">
+        <div class="stack" id="stateStack" aria-label="Time in each state this session"></div>
+        <div class="legend" id="stateLegend"></div>
+      </div>
+    </section>
+    <section class="card kpi">
+      <h2>Ventilation fan</h2>
+      <div class="value" id="fanVal">–</div>
+      <div class="sub" id="fanSub">–</div>
+    </section>
+  </div>
+
+  <div class="grid kpis">
+    <section class="card kpi"><div class="label">Packets received</div><div class="value" id="kRx">–</div><div class="sub" id="kRxSub">authenticated, this session</div></section>
+    <section class="card kpi"><div class="label">Packets missed</div><div class="value" id="kMissed">–</div><div class="sub" id="kMissedSub">gaps in the edge sequence</div></section>
+    <section class="card kpi"><div class="label">Packets rejected</div><div class="value" id="kRej">–</div><div class="sub" id="kRejSub">failed security checks</div></section>
+    <section class="card kpi"><div class="label">WARNING triggered</div><div class="value" id="kWarn">–</div><div class="sub" id="kWarnSub">times this session</div></section>
+    <section class="card kpi"><div class="label">CRITICAL triggered</div><div class="value" id="kCrit">–</div><div class="sub" id="kCritSub">times this session</div></section>
+  </div>
+
+  <section class="card" style="margin-bottom:12px">
+    <h2 id="lineTitle">Air quality over time</h2>
+    <div class="chart-box"><canvas id="lineChart" aria-label="Reading over time"></canvas></div>
+    <div class="legend" id="lineLegend"></div>
+  </section>
+
+  <div class="grid half">
+    <section class="card">
+      <h2 id="histTitle">Session histogram</h2>
+      <div class="chart-box small"><canvas id="histChart" aria-label="Histogram of readings this session"></canvas></div>
+      <div class="legend" id="histLegend"></div>
+    </section>
+    <section class="card">
+      <h2>Edge nodes</h2>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Node</th><th>Sensor</th><th>Reading</th><th>Status</th><th>Last seen</th><th>RSSI / SNR</th><th>Rx</th><th>Missed</th></tr></thead>
+        <tbody id="nodeRows"><tr><td colspan="8" class="muted">No nodes heard yet</td></tr></tbody>
+      </table></div>
+      <h2 style="margin-top:18px">Rejected packets by reason</h2>
+      <div class="table-wrap"><table><tbody id="rejRows"><tr><td class="muted">–</td></tr></tbody></table></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Event log</h2>
+    <div id="log"><div class="muted">Events (state changes, alerts, rejects, fan, reboots) appear here live.</div></div>
+  </section>
+
+  <footer id="foot">Topics iot/T15/guard/{status, event, summary, history}. Summary every 10 s, history every 60 s (both retained, so this page fills in as soon as it connects).</footer>
+</main>
+
+<script>
+(() => {
+"use strict";
+const BASE = "iot/T15/guard/";
+const STATES = ["NO_DATA", "NORMAL", "WARNING", "CRITICAL"];
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const STATE_META = {
+  NO_DATA:  { color: "--nodata",   icon: "?", label: "NO DATA" },
+  NORMAL:   { color: "--good",     icon: "✓", label: "NORMAL" },
+  WARNING:  { color: "--warning",  icon: "!", label: "WARNING" },
+  CRITICAL: { color: "--critical", icon: "✕", label: "CRITICAL" },
+};
+const METRIC_LABEL = { voc_index: "VOC index (SGP41)", raw_adc: "MQ-135 raw ADC" };
+
+let summary = null, metric = "voc_index", thresholds = { voc_index: [150, 300], raw_adc: [100, 250] };
+let histPoints = [];        // [{x: ms, y}] per-minute max from the retained history
+let livePoints = [];        // [{x: ms, y}] from rx events
+let lastMsgAt = 0, deviceOnline = null;
+let client = null, demoTimer = null;
+
+// ---------------------------------------------------------------- charts
+Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+Chart.defaults.animation = false;
+function themeColors() {
+  return { text2: css("--text-2"), muted: css("--muted"), grid: css("--grid"), series: css("--series"),
+           warning: css("--warning"), critical: css("--critical"), good: css("--good"), surface: css("--surface") };
+}
+const lineChart = new Chart($("lineChart"), {
+  type: "line",
+  data: { datasets: [
+    { label: "Per-minute max (history)", data: [], borderWidth: 2, pointRadius: 0, tension: 0, spanGaps: false },
+    { label: "Live readings", data: [], borderWidth: 0, pointRadius: 4, pointHoverRadius: 6, showLine: false },
+    { label: "WARNING", data: [], borderWidth: 1.5, borderDash: [5, 4], pointRadius: 0 },
+    { label: "CRITICAL", data: [], borderWidth: 1.5, borderDash: [5, 4], pointRadius: 0 },
+  ]},
+  options: {
+    maintainAspectRatio: false, parsing: false, normalized: true,
+    interaction: { mode: "nearest", axis: "x", intersect: false },
+    plugins: { legend: { display: false }, tooltip: { callbacks: {
+      title: items => new Date(items[0].parsed.x).toLocaleString(),
+      label: it => `${it.dataset.label}: ${it.parsed.y}` } } },
+    scales: {
+      x: { type: "linear", ticks: { maxTicksLimit: 8, callback: v => fmtTime(v) } },
+      y: { beginAtZero: true, title: { display: true, text: "" } },
+    },
+  },
+});
+const histChart = new Chart($("histChart"), {
+  type: "bar",
+  data: { labels: [], datasets: [{ label: "Readings", data: [], borderRadius: 4, borderSkipped: "start", barPercentage: 1, categoryPercentage: 1, borderWidth: 0 }] },
+  options: {
+    maintainAspectRatio: false,
+    plugins: { legend: { display: false }, tooltip: { callbacks: {
+      title: items => `${metricShort()} ${items[0].label}`, label: it => `${it.parsed.y} readings` } } },
+    scales: { x: { grid: { display: false }, ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 10 } },
+              y: { beginAtZero: true, ticks: { precision: 0 }, title: { display: true, text: "readings" } } },
+  },
+});
+function applyTheme() {
+  const c = themeColors();
+  for (const ch of [lineChart, histChart]) {
+    for (const k of ["x", "y"]) {   // plain property writes: Chart.js option proxies dislike Object.assign
+      const ax = ch.options.scales[k];
+      ax.ticks.color = c.muted; ax.grid.color = c.grid; ax.border.color = c.grid; ax.title.color = c.text2;
+    }
+  }
+  const [h, l, w, cr] = lineChart.data.datasets;
+  h.borderColor = c.series; h.backgroundColor = c.series;
+  l.backgroundColor = c.series; l.borderColor = c.surface; l.pointBorderWidth = 2; l.pointBorderColor = c.surface;
+  w.borderColor = c.warning; cr.borderColor = c.critical;
+  $("lineLegend").innerHTML = `<span><i style="background:${c.series}"></i>${metricShort()}: line = per-minute max, dots = live packets</span>
+    <span><i style="background:${c.warning}"></i>WARNING threshold</span><span><i style="background:${c.critical}"></i>CRITICAL threshold</span>`;
+  renderHist();
+  lineChart.update();
+}
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+
+function metricShort() { return metric === "raw_adc" ? "raw ADC" : "VOC index"; }
+function fmtTime(ms) {
+  const d = new Date(ms), now = Date.now();
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return now - ms > 20 * 3600e3 ? d.toLocaleDateString([], { month: "short", day: "numeric" }) + " " + t : t;
+}
+function fmtDur(s) {
+  if (s == null) return "–";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  const h = Math.floor(s / 3600); return `${h}h ${Math.floor((s % 3600) / 60)}m`;
+}
+function fmtAgo(s) { return s < 2 ? "just now" : `${fmtDur(s)} ago`; }
+
+function renderLine() {
+  const thr = thresholds[metric] || [0, 0];
+  const pts = histPoints.concat(livePoints);
+  const xs = pts.map(p => p.x);
+  const x0 = xs.length ? Math.min(...xs) : Date.now() - 3600e3, x1 = Math.max(Date.now(), ...xs);
+  const [h, l, w, c] = lineChart.data.datasets;
+  h.data = histPoints; l.data = livePoints;
+  w.data = [{ x: x0, y: thr[0] }, { x: x1, y: thr[0] }];
+  c.data = [{ x: x0, y: thr[1] }, { x: x1, y: thr[1] }];
+  lineChart.options.scales.x.min = x0; lineChart.options.scales.x.max = x1;
+  lineChart.options.scales.y.title.text = METRIC_LABEL[metric] || metric;
+  lineChart.options.scales.y.suggestedMax = thr[1] * 1.15;
+  $("lineTitle").textContent = `${METRIC_LABEL[metric] || metric} over time`;
+  lineChart.update();
+}
+
+function renderHist() {
+  if (!summary || !summary.hist) return;
+  const hm = summary.hist[metric] || summary.hist.voc_index;
+  const bin = hm.bin, thr = thresholds[metric] || [Infinity, Infinity], c = themeColors();
+  const labels = hm.counts.map((_, i) => `${i * bin}–${(i + 1) * bin - 1}`);
+  const colors = hm.counts.map((_, i) => {
+    const lo = i * bin; return lo >= thr[1] ? c.critical : lo >= thr[0] ? c.warning : c.series;
+  });
+  const total = hm.counts.reduce((a, b) => a + b, 0);
+  histChart.data.labels = labels;
+  histChart.data.datasets[0].data = hm.counts;
+  histChart.data.datasets[0].backgroundColor = colors;
+  const xt = histChart.options.scales.x.title; xt.display = true; xt.text = METRIC_LABEL[metric] || metric;
+  histChart.update();
+  $("histTitle").textContent = `Session histogram · ${total} readings`;
+  $("histLegend").innerHTML = `<span><i style="background:${c.series}"></i>below WARNING (&lt; ${thr[0]})</span>
+    <span><i style="background:${c.warning}"></i>WARNING range</span><span><i style="background:${c.critical}"></i>CRITICAL range (≥ ${thr[1]})</span>`;
+}
+
+// ---------------------------------------------------------------- summary → page
+function renderSummary(s) {
+  summary = s;
+  if (s.metric && s.metric !== "none") metric = s.metric;
+  if (s.thresholds) thresholds = s.thresholds;
+  setState(s.state, s.state === "NO_DATA" ? "No usable packet within 3 edge periods" : `Base station up ${fmtDur(s.uptime_s)} · fw ${s.fw}`);
+  $("fanVal").textContent = s.fan ? "ON" : "OFF";
+  $("fanSub").textContent = `started ${s.triggers.fan_starts}× · ran ${fmtDur(s.fan_on_s)} this session`;
+  $("kRx").textContent = s.rx;
+  $("kMissed").textContent = s.missed;
+  const sent = s.rx + s.missed;
+  $("kMissedSub").textContent = sent ? `${(100 * s.rx / sent).toFixed(1)}% delivery (gaps in edge seq)` : "gaps in the edge sequence";
+  $("kRej").textContent = s.rejects.total;
+  $("kWarn").textContent = s.triggers.warning;
+  $("kCrit").textContent = s.triggers.critical;
+  $("kWarnSub").textContent = `${fmtDur(s.time_in_state_s.WARNING)} in WARNING`;
+  $("kCritSub").textContent = `${fmtDur(s.time_in_state_s.CRITICAL)} in CRITICAL`;
+
+  // time in state
+  const t = s.time_in_state_s, tot = STATES.reduce((a, k) => a + (t[k] || 0), 0) || 1;
+  $("stateStack").innerHTML = STATES.filter(k => t[k] > 0).map(k =>
+    `<div title="${STATE_META[k].label}: ${fmtDur(t[k])}" style="flex:${t[k]};background:var(${STATE_META[k].color})"></div>`).join("");
+  $("stateLegend").innerHTML = STATES.map(k =>
+    `<span><i style="background:var(${STATE_META[k].color})"></i>${STATE_META[k].label} ${fmtDur(t[k] || 0)} (${(100 * (t[k] || 0) / tot).toFixed(1)}%)</span>`).join("");
+
+  // nodes
+  $("nodeRows").innerHTML = s.nodes.length ? s.nodes.map(n => `<tr>
+      <td>${String(n.node).padStart(2, "0")}</td><td>${esc(n.sensor)}</td>
+      <td>${n.value >= 0 ? `${n.value} <span class="muted">${n.metric === "voc_index" ? "VOC idx" : "ADC"}</span>` : "–"}</td>
+      <td>${esc(n.status)}</td><td>${fmtAgo(n.last_seen_s)} <span class="muted">/ every ${n.period_s}s</span></td>
+      <td>${n.rssi} dBm / ${n.snr}</td><td>${n.rx}</td><td>${n.missed}</td></tr>`).join("")
+    : `<tr><td colspan="8" class="muted">No nodes heard yet this session</td></tr>`;
+  const r = s.rejects;
+  $("rejRows").innerHTML = [["Authentication failed (bad key / tampered)", r.auth_fail], ["Replay (old sequence)", r.replay],
+    ["Rate limited (< 4 s apart)", r.rate_limited], ["Malformed", r.malformed]]
+    .map(([k, v]) => `<tr><td>${k}</td><td style="text-align:right">${v}</td></tr>`).join("");
+  $("foot").textContent = `Base station Wi-Fi RSSI ${s.cloud.wifi_rssi} dBm · ${s.cloud.pub_ok} MQTT publishes · ${s.cloud.mqtt_connects} broker connects · ${s.cloud.queue_dropped} events dropped while offline. Topics iot/T15/guard/{status, event, summary, history}.`;
+  applyTheme(); renderLine();
+}
+
+function setState(name, sub) {
+  const m = STATE_META[name] || STATE_META.NO_DATA;
+  $("stName").textContent = m.label; $("stIcon").textContent = m.icon;
+  $("stIcon").style.background = `var(${m.color})`;
+  $("stIcon").style.color = name === "WARNING" ? "#0b0b0b" : "#fff";
+  if (sub) $("stSub").textContent = sub;
+}
+
+function renderHistory(h) {
+  const end = (h.epoch ? h.epoch * 1000 : Date.now());
+  const n = h.max.length;
+  // null minutes stay in, so the line breaks where nothing arrived
+  histPoints = h.max.map((v, i) => ({ x: end - (n - 1 - i) * 60e3, y: v }));
+  const cutoff = n ? histPoints[0].x : 0;
+  livePoints = livePoints.filter(p => p.x >= cutoff);
+  if (h.metric && h.metric !== "none") metric = h.metric;
+  renderLine();
+}
+
+function onEvent(e) {
+  if (e.type === "rx" && e.payload) {
+    const p = e.payload, v = p.voc_index ?? p.raw_adc;
+    if (p.status === "ok" && v != null) {
+      livePoints.push({ x: Date.now(), y: v });
+      if (livePoints.length > 3000) livePoints.shift();
+      if (p.voc_index != null) metric = "voc_index"; else metric = "raw_adc";
+      renderLine();
+    }
+    if (e.state) setState(e.state);
+    log("rx", `node ${p.node} seq ${p.seq} ${p.voc_index != null ? "VOC " + p.voc_index : "ADC " + p.raw_adc} (${p.status})${e.simulated ? " [simulated]" : ""} RSSI ${e.rssi ?? "–"}`, "--muted", true);
+  } else if (e.type === "state") {
+    setState(e.to);
+    log("state", `${e.from} → ${e.to}${e.value >= 0 ? ` (${e.metric} ${e.value})` : ` (${e.source})`}`, STATE_META[e.to]?.color || "--text");
+  } else if (e.type === "fan") log("fan", e.fan ? "fan ON" : "fan OFF", "--series");
+  else if (e.type === "reject") log("reject", `${e.reason}${e.node ? " node " + e.node : ""} RSSI ${e.rssi}`, "--critical");
+  else if (e.type === "alert") log("alert", `${e.reason} (${e.rejects_in_window} rejects in ${e.window_s}s)`, "--critical");
+  else if (e.type === "boot") log("boot", `base station booted (${e.reset_reason}), fw ${e.fw}`, "--text");
+  else if (e.type === "cloud") log("cloud", e.event, "--muted");
+}
+
+const LOG_MAX = 200;
+function log(kind, text, colorVar, quiet) {
+  const box = $("log");
+  if (box.firstElementChild && box.firstElementChild.classList.contains("muted")) box.innerHTML = "";
+  const d = document.createElement("div");
+  if (quiet) d.style.opacity = .7;
+  d.innerHTML = `<time>${new Date().toLocaleTimeString()}</time><b style="color:var(${colorVar})">${kind}</b><span>${esc(text)}</span>`;
+  box.prepend(d);
+  while (box.children.length > LOG_MAX) box.lastChild.remove();
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+
+function onMessage(topic, buf) {
+  lastMsgAt = Date.now();
+  const sub = topic.slice(BASE.length), text = buf.toString();
+  if (sub === "status") { deviceOnline = text === "online"; renderPills(); return; }
+  let j; try { j = JSON.parse(text); } catch { return; }
+  if (sub === "summary") renderSummary(j);
+  else if (sub === "history") renderHistory(j);
+  else if (sub === "event") onEvent(j);
+  renderPills();
+}
+
+function renderPills(brokerState) {
+  if (brokerState) {
+    const [txt, col] = brokerState; $("brokerTxt").textContent = txt; $("brokerDot").style.background = `var(${col})`;
+  }
+  $("devTxt").textContent = deviceOnline === null ? "Base station: unknown" : deviceOnline ? "Base station: online" : "Base station: OFFLINE";
+  $("devDot").style.background = `var(${deviceOnline === null ? "--nodata" : deviceOnline ? "--good" : "--critical"})`;
+  $("updTxt").textContent = lastMsgAt ? `Last message ${fmtAgo(Math.round((Date.now() - lastMsgAt) / 1000))}` : "No data yet";
+}
+setInterval(() => renderPills(), 1000);
+
+// ---------------------------------------------------------------- connection
+const STORE = "guard-dashboard-conn";
+function loadSaved() { try { return JSON.parse(localStorage.getItem(STORE) || "null"); } catch { return null; } }
+function save(c) { try { localStorage.setItem(STORE, JSON.stringify(c)); } catch {} }
+function forget() { try { localStorage.removeItem(STORE); } catch {} }
+
+function connect(c) {
+  stopDemo();
+  if (client) { client.end(true); client = null; }
+  $("connErr").textContent = "";
+  renderPills(["Broker: connecting…", "--warning"]);
+  client = mqtt.connect(`wss://${c.host}:8084/mqtt`, {
+    username: c.user, password: c.pass, clientId: "guard-dash-" + Math.random().toString(16).slice(2, 10),
+    clean: true, reconnectPeriod: 5000, connectTimeout: 10000,
+  });
+  client.on("connect", () => {
+    renderPills([`Broker: connected (${c.host.split(".")[0]}…)`, "--good"]);
+    client.subscribe(BASE + "#", { qos: 0 });
+    $("connectCard").hidden = true;
+  });
+  client.on("reconnect", () => renderPills(["Broker: reconnecting…", "--warning"]));
+  client.on("offline", () => renderPills(["Broker: offline", "--critical"]));
+  client.on("error", err => { $("connErr").textContent = "Broker error: " + err.message; renderPills(["Broker: error", "--critical"]); });
+  client.on("message", onMessage);
+}
+
+$("connForm").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const host = $("fHost").value.trim().replace(/^(mqtts?|wss?|ssl):\/\//, "").replace(/[:/].*$/, "");
+  const c = { host, user: $("fUser").value.trim(), pass: $("fPass").value };
+  if ($("fRemember").checked) save(c); else forget();
+  connect(c);
+});
+$("settingsBtn").addEventListener("click", () => { $("connectCard").hidden = !$("connectCard").hidden; });
+$("demoBtn").addEventListener("click", startDemo);
+
+// ---------------------------------------------------------------- demo (synthetic, clearly labelled)
+function startDemo() {
+  if (client) { client.end(true); client = null; }
+  $("connectCard").hidden = true;
+  renderPills(["Broker: DEMO DATA (not live)", "--warning"]);
+  const now = Date.now(), minutes = 360;
+  const max = [], st = [];
+  for (let i = 0; i < minutes; i++) {
+    let v = 88 + Math.round(8 * Math.sin(i / 40) + 4 * Math.random());
+    if (i > 200 && i < 206) v = [161, 240, 366, 310, 190, 120][i - 201] ?? v;
+    if (i > 300 && i < 303) v = 172;
+    max.push(i % 97 === 0 ? null : v);
+  }
+  renderHistory({ epoch: now / 1000, metric: "voc_index", max });
+  const hist = new Array(20).fill(0);
+  max.forEach(v => { if (v != null) hist[Math.min(19, Math.floor(v / 25))]++; });
+  let rx = 412, seq = 412, state = "NORMAL";
+  const mk = () => ({
+    type: "summary", fw: "demo", uptime_s: minutes * 60, epoch: Date.now() / 1000, state, fan: state !== "NORMAL",
+    metric: "voc_index", thresholds: { voc_index: [150, 300], raw_adc: [100, 250] },
+    rx, missed: 3, rejects: { total: 7, auth_fail: 4, replay: 2, rate_limited: 1, malformed: 0 },
+    triggers: { warning: 2, critical: 1, fan_starts: 2 }, fan_on_s: 410,
+    time_in_state_s: { NO_DATA: 75, NORMAL: minutes * 60 - 485, WARNING: 290, CRITICAL: 120 },
+    nodes: [{ node: 1, sensor: "sgp41", status: "ok", rx, missed: 3, last_seen_s: 4, metric: "voc_index", value: 92, rssi: -41, snr: 9, period_s: 60, seq }],
+    hist: { voc_index: { bin: 25, counts: hist }, raw_adc: { bin: 64, counts: new Array(16).fill(0) } },
+    cloud: { wifi_rssi: -52, pub_ok: 1880, pub_fail: 0, queue_dropped: 0, mqtt_connects: 1 },
+  });
+  deviceOnline = true;
+  renderSummary(mk());
+  onEvent({ type: "boot", reset_reason: "power_on", fw: "demo" });
+  demoTimer = setInterval(() => {
+    const v = 86 + Math.round(10 * Math.random());
+    rx++; seq++; hist[Math.floor(v / 25)]++;
+    lastMsgAt = Date.now();
+    onEvent({ type: "rx", rssi: -41, state, payload: { node: "01", seq, voc_index: v, status: "ok" } });
+    renderSummary(mk());
+  }, 3000);
+}
+function stopDemo() { if (demoTimer) { clearInterval(demoTimer); demoTimer = null; } }
+
+// ---------------------------------------------------------------- start
+applyTheme(); renderLine();
+const params = new URLSearchParams(location.search);
+const saved = loadSaved();
+if (params.has("host")) $("fHost").value = params.get("host");
+if (saved) { $("fHost").value = saved.host; $("fUser").value = saved.user; $("fPass").value = saved.pass; $("fRemember").checked = true; }
+if (params.has("demo")) startDemo();
+else if (saved) connect(saved);
+})();
+</script>
+</body>
+</html>

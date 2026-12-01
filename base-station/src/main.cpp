@@ -30,12 +30,18 @@
 // simulated reading is printed every second:
 //   {"type":"rx","simulated":true,...,"payload":{"node":"POT","seq":N,"raw_adc":N,"status":"ok"}}
 // No buzzer / OLED yet.
+//
+// Cloud (include/guard_cloud.h): every logged line is also published over Wi-Fi + MQTT/TLS to
+// the EMQX broker, plus retained session summaries (nodes, counters, histogram) and a 24 h
+// per-minute history, for the web dashboard in dashboard/index.html. Runs on core 0; if the
+// board has no cloud credentials it behaves exactly as before.
 
 #include <Arduino.h>
 #include <SPI.h>
 #include <RH_RF95.h>
 #include <esp_system.h>
 #include "guard_security.h"
+#include "guard_cloud.h"
 #include "guard_atecc.h"
 
 // ---- Pins ----
@@ -115,6 +121,7 @@ void setFan(bool on, unsigned long now) {
   if (on == fanOn) return;
   fanOn = on;
   digitalWrite(PIN_FAN, on ? HIGH : LOW);
+  cloudFan(on, now);
   char line[64];
   snprintf(line, sizeof(line), "{\"type\":\"fan\",\"fan\":%s,\"ms\":%lu}", on ? "true" : "false", now);
   emitLine(line);
@@ -153,6 +160,7 @@ void setState(State next, int v, const Metric &m, const char *source, unsigned l
   if (next == state) return;
   State prev = state;
   state = next;
+  cloudState(prev, next, now);
   updateOutputs(now);
   char line[160];
   snprintf(line, sizeof(line), "{\"type\":\"state\",\"from\":\"%s\",\"to\":\"%s\",\"metric\":\"%s\",\"value\":%d,\"source\":\"%s\",\"fan\":%s}",
@@ -176,6 +184,19 @@ bool extractInt(const char *json, const char *key, int &out) {
   p += strlen(pat);
   if (!(*p == '-' || isdigit((unsigned char)*p))) return false;
   out = atoi(p);
+  return true;
+}
+
+// Copies a short string field ("key":"value") into out. Returns false if absent.
+bool extractStr(const char *json, const char *key, char *out, size_t cap) {
+  char pat[24];
+  snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+  const char *p = strstr(json, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  size_t i = 0;
+  while (*p && *p != '"' && i + 1 < cap) out[i++] = *p++;
+  out[i] = '\0';
   return true;
 }
 
@@ -218,6 +239,7 @@ void handlePacket(unsigned long now) {
   char json[RH_RF95_MAX_MESSAGE_LEN + 1];
   uint8_t node; uint32_t boot = 0, pseq = 0;
   Verdict v = openPacket(buf, len, json, node, boot, pseq, now);
+  if (v == PKT_OK || v == PKT_RATE) cloudSeq(node, boot, pseq);   // authentic: track seq gaps
   if (v != PKT_OK || !looksLikeJsonObject(json, strlen(json))) {
     logReject(v == PKT_OK ? PKT_MALFORMED : v, len, node, boot, pseq, now);
     return;
@@ -227,16 +249,24 @@ void handlePacket(unsigned long now) {
   // Feed the FSM first so the rx line records the state this reading produced.
   // Only "status":"ok" readings feed it: warm-up readings are ignored (MQ-135 cold-start spike,
   // SGP41 VOC index still 0), and so are SGP41 "sensor_error" packets.
-  int level, period;
+  int level = -1, period = 0;
+  const Metric *metric = &METRIC_NONE;
   if (extractInt(json, "period_s", period) && period > 0) edgePeriodS = period;
   bool usable = strstr(json, "\"status\":\"ok\"") != nullptr;
   if (usable && extractInt(json, "voc_index", level)) {
+    metric = &METRIC_VOC;
     feedReading(level, METRIC_VOC, "lora", now);
   } else if (usable && extractInt(json, "raw_adc", level)) {
+    metric = &METRIC_ADC;
     feedReading(level, METRIC_ADC, "lora", now);
   } else {
+    level = -1;
     lastReadingMs = now;  // link is alive even if this reading isn't usable
   }
+  char sensor[8] = "mq135", status[14] = "?";
+  extractStr(json, "sensor", sensor, sizeof(sensor));
+  extractStr(json, "status", status, sizeof(status));
+  cloudRx(node, rf95.lastRssi(), rf95.lastSNR(), period, sensor, status, metric->name, level, now);
 
   char line[400];
   snprintf(line, sizeof(line),
@@ -318,13 +348,16 @@ void setup() {
 #else
   const char *build = "deploy";
 #endif
-  Serial.printf("{\"type\":\"boot\",\"fw\":\"%s\",\"build\":\"%s\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,"
+  cloudBegin(VOC_WARNING, VOC_CRITICAL, ADC_WARNING, ADC_CRITICAL, millis());  // after the key window
+  char bootLine[480];
+  snprintf(bootLine, sizeof(bootLine), "{\"type\":\"boot\",\"fw\":\"%s\",\"build\":\"%s\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,"
                 "\"adc_warning\":%d,\"adc_critical\":%d,\"voc_warning\":%d,\"voc_critical\":%d,\"keyed\":%s,\"key_fp\":\"%s\","
-                "\"atecc\":{\"found\":%s,\"serial\":\"%s\",\"provisioned\":%s,\"signing\":%s}}\n",
+                "\"atecc\":{\"found\":%s,\"serial\":\"%s\",\"provisioned\":%s,\"signing\":%s},\"cloud\":%s}",
                 FW_GIT, build, resetReasonName(esp_reset_reason()), loraOk ? "true" : "false", LORA_FREQ_MHZ,
                 ADC_WARNING, ADC_CRITICAL, VOC_WARNING, VOC_CRITICAL, keyed ? "true" : "false", keyFp,
                 ateccFound ? "true" : "false", ateccSerial, ateccProvisioned ? "true" : "false",
-                signing ? "true" : "false");
+                signing ? "true" : "false", cloudProvisioned ? "true" : "false");
+  emitLine(bootLine);
   if (signing) Serial.printf("{\"type\":\"pubkey\",\"alg\":\"ES256\",\"atecc_serial\":\"%s\",\"pubkey\":\"%s\"}\n",
                              ateccSerial, ateccPubHex);
   if (loraOk) rf95.setModeRx();
@@ -349,15 +382,20 @@ void loop() {
   }
 
   updateOutputs(now);
+  cloudPoll(now, emitLine);
+  cloudSerialSummary(now);
 
   if (now - lastHeartbeat >= HEARTBEAT_MS) {
     lastHeartbeat = now;
     Serial.printf("{\"type\":\"heartbeat\",\"uptime_ms\":%lu,\"lora_ok\":%s,\"rx_count\":%lu,"
                   "\"state\":\"%s\",\"fan\":%s,\"injection\":%s,\"lora_dropped\":%lu,\"keyed\":%s,"
-                  "\"signing\":%s,\"auth_fail\":%lu,\"replay\":%lu,\"rate_limited\":%lu,\"malformed\":%lu}\n",
+                  "\"signing\":%s,\"auth_fail\":%lu,\"replay\":%lu,\"rate_limited\":%lu,\"malformed\":%lu,"
+                  "\"wifi\":%s,\"mqtt\":%s,\"pub_ok\":%lu,\"pub_fail\":%lu}\n",
                   now, loraOk ? "true" : "false", rxCount, stateName(state),
                   fanOn ? "true" : "false", injection ? "true" : "false", loraDropped,
                   keyed ? "true" : "false", signing ? "true" : "false",
-                  cntAuthFail, cntReplay, cntRate, cntMalformed);
+                  cntAuthFail, cntReplay, cntRate, cntMalformed,
+                  cloudWifiUp() ? "true" : "false", cloudMqttUp() ? "true" : "false",
+                  (unsigned long)stats.pubOk, (unsigned long)stats.pubFail);
   }
 }

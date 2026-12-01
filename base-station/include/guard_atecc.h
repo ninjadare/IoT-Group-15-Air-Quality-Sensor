@@ -45,8 +45,10 @@ void ateccBegin() {
 }
 
 // Prints one log line; if the chip is provisioned, follows it with its signature line.
+// Every line is also mirrored to the cloud broker (guard_cloud.h, non-blocking queue).
 void emitLine(const char *line) {
   Serial.println(line);
+  cloudPublishLine(line);
   if (!signing) return;
   uint8_t d[32];
   SHA256 h;

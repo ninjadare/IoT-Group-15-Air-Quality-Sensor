@@ -5,7 +5,10 @@ Reads JSON lines from the ESP32 base station over USB serial, prints each readin
 terminal, and appends every line received to append-only log files:
 
     logs/run_<YYYYmmdd-HHMMSS>/hour_NN/readings.json   one JSON object per line (readings)
-    logs/run_<YYYYmmdd-HHMMSS>/hour_NN/events.json     base-station boot/heartbeat/debug lines
+    logs/run_<YYYYmmdd-HHMMSS>/hour_NN/events.json     base-station boot/heartbeat/debug lines,
+                                                        state/fan/reject/cloud events, and the
+                                                        dashboard summary snapshot every 60 s
+Turn a finished run into numbers + graphs with host/session_report.py.
 
 NN is hours since the run started (hour_00 ... hour_71 for the 72 h test). Every record keeps
 the exact serial line ("raw") plus the PC receive time, and is fsync'd immediately, so the
@@ -210,6 +213,15 @@ def handle_line(line, log, last_seq):
               f"  ({msg.get('metric', 'adc')} {msg.get('value', msg.get('adc'))}, via {msg.get('source')}){RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "fan":
         print(f"{BOLD}{ts[11:19]}  VENT FAN {'ON' if msg.get('fan') else 'OFF'}{RST}", flush=True)
+    elif isinstance(msg, dict) and msg.get("type") == "summary":
+        r, t = msg.get("rejects") or {}, msg.get("triggers") or {}
+        print(f"{DIM}{ts[11:19]}  session summary: rx {msg.get('rx')}  missed {msg.get('missed')}  rejected {r.get('total')}"
+              f"  WARNING x{t.get('warning')}  CRITICAL x{t.get('critical')}  fan on {msg.get('fan_on_s')} s{RST}", flush=True)
+    elif isinstance(msg, dict) and msg.get("type") == "cloud":
+        ev = msg.get("event")
+        color = GRN if ev in ("wifi_up", "mqtt_up") else DIM if ev == "config" else YEL
+        extra = {k: v for k, v in msg.items() if k not in ("type", "event")}
+        print(f"{color}{ts[11:19]}  cloud: {ev}  {json.dumps(extra) if extra else ''}{RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "mode":
         print(f"{BOLD}{ts[11:19]}  pot injection {'ON (pot drives the alarm)' if msg.get('injection') else 'OFF (back to LoRa)'}{RST}", flush=True)
     else:
