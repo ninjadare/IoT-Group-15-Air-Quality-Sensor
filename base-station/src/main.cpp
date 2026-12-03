@@ -10,8 +10,11 @@
 // Outputs:  NORMAL   green solid, fan off
 //           WARNING  yellow solid, fan on
 //           CRITICAL red solid,   fan on
-//           NO_DATA  yellow blinking, fan left as it was (no packet yet, or link lost:
-//                    nothing for 3 edge periods + 5 s)
+//           NO_DATA  yellow blinking. Fan OFF only while the base has just booted and is waiting
+//                    for the edge's first packet. Fan ON (fail-safe) once the link is LOST:
+//                    nothing for 3 edge periods + 5 s after a packet, or no packet at all within
+//                    LINK_GRACE_BOOT_MS of boot. A jammed or dead link vents instead of
+//                    leaving the room unwatched with the fan off (security review finding 3).
 // The fan keeps running FAN_OFF_DELAY_MS after the alarm clears, so the relay doesn't chatter
 // around a threshold.
 //
@@ -20,7 +23,8 @@
 // NVS) and arrive >= 4 s after the last accepted one (rate limit). Anything else is dropped
 // before parsing and logged as {"type":"reject","reason":...}; > 20 rejects in 60 s logs
 // {"type":"alert","reason":"rf_flood"} and fast-blinks the yellow LED. Key provisioning:
-// include/guard_security.h. Log signing by the ATECC608A once provisioned: include/guard_atecc.h.
+// include/guard_security.h. Log signing (ES256: software key in NVS now, ATECC608A once
+// provisioned): include/guard_atecc.h.
 //
 // Test mode (env `demo` only, -D DEMO_INJECTION; compiled out of the deployment env `esp32dev`):
 // press button 1 (D32) to toggle potentiometer injection (D34). While on, LoRa
@@ -30,12 +34,18 @@
 // simulated reading is printed every second:
 //   {"type":"rx","simulated":true,...,"payload":{"node":"POT","seq":N,"raw_adc":N,"status":"ok"}}
 // No buzzer / OLED yet.
+//
+// Cloud (include/guard_cloud.h): every logged line is also published over Wi-Fi + MQTT/TLS to
+// the EMQX broker, plus retained session summaries (nodes, counters, histogram) and a 24 h
+// per-minute history, for the web dashboard in dashboard/index.html. Runs on core 0; if the
+// board has no cloud credentials it behaves exactly as before.
 
 #include <Arduino.h>
 #include <SPI.h>
 #include <RH_RF95.h>
 #include <esp_system.h>
 #include "guard_security.h"
+#include "guard_cloud.h"
 #include "guard_atecc.h"
 
 // ---- Pins ----
@@ -69,6 +79,9 @@ const unsigned long HEARTBEAT_MS    = 10000UL;
 // NO_DATA if nothing arrives for 3 edge periods + 5 s. The edge reports its period ("period_s")
 // in every packet, so this follows whichever edge firmware (slice test 10 s / regular 300 s) runs.
 const unsigned long DEFAULT_PERIOD_S = 10;
+// Longest wait for the first edge packet after a base boot before NO_DATA counts as a lost link
+// (fan on): 3 periods of the slowest edge firmware (`regular`, 300 s) + 5 s.
+const unsigned long LINK_GRACE_BOOT_MS = (300UL * 3 + 5) * 1000UL;
 const unsigned long FAN_OFF_DELAY_MS = 5000UL;  // fan keeps running this long after the alarm
                                                 // clears. DEMO value; ~30000 for deployment.
 const unsigned long POT_SAMPLE_MS   = 100UL;    // FSM update rate in pot mode
@@ -101,6 +114,7 @@ uint32_t rxCount = 0;
 
 State state = NO_DATA;
 bool fanOn = false;
+bool linkLost = false;             // NO_DATA because the link timed out (not just "no packet yet")
 unsigned long lastAlarmMs = 0;     // last time state was WARNING/CRITICAL
 unsigned long edgePeriodS = DEFAULT_PERIOD_S;
 unsigned long lastHeartbeat = 0, lastReadingMs = 0, lastPotSample = 0, lastPotPrint = 0;
@@ -111,12 +125,13 @@ unsigned long btnChangedAt = 0;
 
 // ---------------------------------------------------------------- outputs
 
-void setFan(bool on, unsigned long now) {
+void setFan(bool on, const char *why, unsigned long now) {
   if (on == fanOn) return;
   fanOn = on;
   digitalWrite(PIN_FAN, on ? HIGH : LOW);
-  char line[64];
-  snprintf(line, sizeof(line), "{\"type\":\"fan\",\"fan\":%s,\"ms\":%lu}", on ? "true" : "false", now);
+  cloudFan(on, now);
+  char line[96];
+  snprintf(line, sizeof(line), "{\"type\":\"fan\",\"fan\":%s,\"why\":\"%s\",\"ms\":%lu}", on ? "true" : "false", why, now);
   emitLine(line);
 }
 
@@ -128,9 +143,11 @@ void updateOutputs(unsigned long now) {
   digitalWrite(PIN_LED_YEL, flood ? fastBlink : (state == WARNING || (state == NO_DATA && blink)));
   digitalWrite(PIN_LED_RED, state == CRITICAL);
   // Fan runs during an alarm and for FAN_OFF_DELAY_MS after it clears, however long the alarm
-  // lasted. NO_DATA leaves the fan as it is, so a link lost mid-alarm keeps venting.
-  if (state == WARNING || state == CRITICAL) { lastAlarmMs = now; setFan(true, now); }
-  else if (state == NORMAL && now - lastAlarmMs >= FAN_OFF_DELAY_MS) setFan(false, now);
+  // lasted. A LOST link (jamming, dead edge, flat power bank) counts as an alarm: fail safe,
+  // vent. NO_DATA right after boot, before the edge was ever heard, leaves the fan as it is.
+  if (state == WARNING || state == CRITICAL) { lastAlarmMs = now; setFan(true, "alarm", now); }
+  else if (state == NO_DATA && linkLost)     { lastAlarmMs = now; setFan(true, "link_lost", now); }
+  else if (state == NORMAL && now - lastAlarmMs >= FAN_OFF_DELAY_MS) setFan(false, "clear", now);
 }
 
 // ---------------------------------------------------------------- state machine
@@ -153,6 +170,7 @@ void setState(State next, int v, const Metric &m, const char *source, unsigned l
   if (next == state) return;
   State prev = state;
   state = next;
+  cloudState(prev, next, now);
   updateOutputs(now);
   char line[160];
   snprintf(line, sizeof(line), "{\"type\":\"state\",\"from\":\"%s\",\"to\":\"%s\",\"metric\":\"%s\",\"value\":%d,\"source\":\"%s\",\"fan\":%s}",
@@ -162,6 +180,7 @@ void setState(State next, int v, const Metric &m, const char *source, unsigned l
 
 void feedReading(int v, const Metric &m, const char *source, unsigned long now) {
   lastReadingMs = now;
+  linkLost = false;
   setState(classify(v, m, state), v, m, source, now);
 }
 
@@ -176,6 +195,19 @@ bool extractInt(const char *json, const char *key, int &out) {
   p += strlen(pat);
   if (!(*p == '-' || isdigit((unsigned char)*p))) return false;
   out = atoi(p);
+  return true;
+}
+
+// Copies a short string field ("key":"value") into out. Returns false if absent.
+bool extractStr(const char *json, const char *key, char *out, size_t cap) {
+  char pat[24];
+  snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+  const char *p = strstr(json, pat);
+  if (!p) return false;
+  p += strlen(pat);
+  size_t i = 0;
+  while (*p && *p != '"' && i + 1 < cap) out[i++] = *p++;
+  out[i] = '\0';
   return true;
 }
 
@@ -218,6 +250,20 @@ void handlePacket(unsigned long now) {
   char json[RH_RF95_MAX_MESSAGE_LEN + 1];
   uint8_t node; uint32_t boot = 0, pseq = 0;
   Verdict v = openPacket(buf, len, json, node, boot, pseq, now);
+  if (v == PKT_OK || v == PKT_RATE) {
+    cloudSeq(node, boot, pseq);   // authentic: track seq gaps
+    // Security review finding 2: the link key sits unencrypted in the Uno's EEPROM, and reading
+    // it out needs a sketch upload, which reboots the edge. Every edge reboot is logged as an
+    // alert (also in the cloud), so a key grab can't happen silently. Benign causes (power bank
+    // cut-out, manual reset) look the same and have to be explained in the run notes.
+    if (edgeRebooted) {
+      edgeRebooted = false;
+      char line[160];
+      snprintf(line, sizeof(line), "{\"type\":\"alert\",\"reason\":\"edge_reboot\",\"node\":%u,\"boot_prev\":%lu,\"boot\":%lu,\"seq\":%lu}",
+               node, (unsigned long)edgePrevBoot, (unsigned long)boot, (unsigned long)pseq);
+      emitLine(line);
+    }
+  }
   if (v != PKT_OK || !looksLikeJsonObject(json, strlen(json))) {
     logReject(v == PKT_OK ? PKT_MALFORMED : v, len, node, boot, pseq, now);
     return;
@@ -227,16 +273,25 @@ void handlePacket(unsigned long now) {
   // Feed the FSM first so the rx line records the state this reading produced.
   // Only "status":"ok" readings feed it: warm-up readings are ignored (MQ-135 cold-start spike,
   // SGP41 VOC index still 0), and so are SGP41 "sensor_error" packets.
-  int level, period;
+  int level = -1, period = 0;
+  const Metric *metric = &METRIC_NONE;
   if (extractInt(json, "period_s", period) && period > 0) edgePeriodS = period;
   bool usable = strstr(json, "\"status\":\"ok\"") != nullptr;
   if (usable && extractInt(json, "voc_index", level)) {
+    metric = &METRIC_VOC;
     feedReading(level, METRIC_VOC, "lora", now);
   } else if (usable && extractInt(json, "raw_adc", level)) {
+    metric = &METRIC_ADC;
     feedReading(level, METRIC_ADC, "lora", now);
   } else {
+    level = -1;
     lastReadingMs = now;  // link is alive even if this reading isn't usable
+    linkLost = false;
   }
+  char sensor[8] = "mq135", status[14] = "?";
+  extractStr(json, "sensor", sensor, sizeof(sensor));
+  extractStr(json, "status", status, sizeof(status));
+  cloudRx(node, rf95.lastRssi(), rf95.lastSNR(), period, sensor, status, metric->name, level, now);
 
   char line[400];
   snprintf(line, sizeof(line),
@@ -305,7 +360,8 @@ void setup() {
   delay(300);
 
   securityBegin();   // NVS key + replay state, 3 s KEY window (host/provision.py)
-  ateccBegin();      // read-only: serial + lock status; signing only if provisioned
+  ateccBegin();      // ATECC read-only (serial + lock status); signs with it if provisioned,
+                     // else with the software log key in NVS
 
   pinMode(PIN_LORA_RST, OUTPUT);
   digitalWrite(PIN_LORA_RST, LOW);  delay(10);
@@ -318,15 +374,17 @@ void setup() {
 #else
   const char *build = "deploy";
 #endif
-  Serial.printf("{\"type\":\"boot\",\"fw\":\"%s\",\"build\":\"%s\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,"
+  cloudBegin(VOC_WARNING, VOC_CRITICAL, ADC_WARNING, ADC_CRITICAL, millis());  // after the key window
+  char bootLine[600];
+  snprintf(bootLine, sizeof(bootLine), "{\"type\":\"boot\",\"fw\":\"%s\",\"build\":\"%s\",\"reset_reason\":\"%s\",\"lora_ok\":%s,\"freq_mhz\":%.1f,"
                 "\"adc_warning\":%d,\"adc_critical\":%d,\"voc_warning\":%d,\"voc_critical\":%d,\"keyed\":%s,\"key_fp\":\"%s\","
-                "\"atecc\":{\"found\":%s,\"serial\":\"%s\",\"provisioned\":%s,\"signing\":%s}}\n",
+                "\"atecc\":{\"found\":%s,\"serial\":\"%s\",\"provisioned\":%s},\"log_sign\":{\"on\":%s,\"source\":\"%s\",\"kid\":\"%s\"},\"cloud\":%s}",
                 FW_GIT, build, resetReasonName(esp_reset_reason()), loraOk ? "true" : "false", LORA_FREQ_MHZ,
                 ADC_WARNING, ADC_CRITICAL, VOC_WARNING, VOC_CRITICAL, keyed ? "true" : "false", keyFp,
                 ateccFound ? "true" : "false", ateccSerial, ateccProvisioned ? "true" : "false",
-                signing ? "true" : "false");
-  if (signing) Serial.printf("{\"type\":\"pubkey\",\"alg\":\"ES256\",\"atecc_serial\":\"%s\",\"pubkey\":\"%s\"}\n",
-                             ateccSerial, ateccPubHex);
+                signing ? "true" : "false", signSource, signKid, cloudProvisioned ? "true" : "false");
+  emitLine(bootLine);
+  printPubKey();
   if (loraOk) rf95.setModeRx();
 }
 
@@ -345,19 +403,36 @@ void loop() {
 
   unsigned long linkTimeoutMs = (injection ? DEFAULT_PERIOD_S : edgePeriodS * 3 + 5) * 1000UL;
   if (state != NO_DATA && now - lastReadingMs > linkTimeoutMs) {
+    linkLost = true;
     setState(NO_DATA, -1, METRIC_NONE, "timeout", now);
+  }
+  // Base booted (or re-keyed) and the edge has never been heard: after the grace period that is
+  // a lost link too (e.g. base rebooted while the link was being jammed).
+  if (state == NO_DATA && !linkLost && lastReadingMs == 0 && now > LINK_GRACE_BOOT_MS) {
+    linkLost = true;
+    char line[96];
+    snprintf(line, sizeof(line), "{\"type\":\"alert\",\"reason\":\"no_link_since_boot\",\"after_s\":%lu}", now / 1000);
+    emitLine(line);
   }
 
   updateOutputs(now);
+  cloudPoll(now, emitLine);
+  cloudSerialSummary(now, printSigned);
 
   if (now - lastHeartbeat >= HEARTBEAT_MS) {
     lastHeartbeat = now;
-    Serial.printf("{\"type\":\"heartbeat\",\"uptime_ms\":%lu,\"lora_ok\":%s,\"rx_count\":%lu,"
+    // Signed too, so the base's own counters (rx, rejects, state, fan) can't be edited in the log.
+    char hb[480];
+    snprintf(hb, sizeof(hb), "{\"type\":\"heartbeat\",\"uptime_ms\":%lu,\"lora_ok\":%s,\"rx_count\":%lu,"
                   "\"state\":\"%s\",\"fan\":%s,\"injection\":%s,\"lora_dropped\":%lu,\"keyed\":%s,"
-                  "\"signing\":%s,\"auth_fail\":%lu,\"replay\":%lu,\"rate_limited\":%lu,\"malformed\":%lu}\n",
+                  "\"signing\":%s,\"auth_fail\":%lu,\"replay\":%lu,\"rate_limited\":%lu,\"malformed\":%lu,"
+                  "\"wifi\":%s,\"mqtt\":%s,\"pub_ok\":%lu,\"pub_fail\":%lu,\"sign_ms_max\":%lu}",
                   now, loraOk ? "true" : "false", rxCount, stateName(state),
                   fanOn ? "true" : "false", injection ? "true" : "false", loraDropped,
                   keyed ? "true" : "false", signing ? "true" : "false",
-                  cntAuthFail, cntReplay, cntRate, cntMalformed);
+                  cntAuthFail, cntReplay, cntRate, cntMalformed,
+                  cloudWifiUp() ? "true" : "false", cloudMqttUp() ? "true" : "false",
+                  (unsigned long)stats.pubOk, (unsigned long)stats.pubFail, signMsMax);
+    printSigned(hb);
   }
 }
