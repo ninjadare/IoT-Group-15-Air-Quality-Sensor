@@ -86,7 +86,7 @@ def analyse(recs):
     node_info = {}
     status_counts = {}
     rejects = {}
-    alerts = 0
+    alerts = {}                        # reason -> count (rf_flood, edge_reboot, no_link_since_boot)
     boots = []                         # base-station boots: (t, reset_reason)
     state, state_since, state_time = None, t0, {s: 0.0 for s in STATES}
     trig = {"warning": 0, "critical": 0, "alarm_episodes": 0}
@@ -129,7 +129,7 @@ def analyse(recs):
             if m.get("reason") == "rate_limited" and m.get("node") is not None:
                 seqs.setdefault((f"{int(m['node']):02d}", m.get("boot")), set()).add(m.get("seq"))
         elif typ == "alert":
-            alerts += 1
+            alerts[m.get("reason")] = alerts.get(m.get("reason"), 0) + 1
         elif typ == "boot":
             boots.append((t, m.get("reset_reason")))
             if "voc_warning" in m:
@@ -220,7 +220,8 @@ def analyse(recs):
         "packet_status": status_counts, "nodes": nodes,
         "packets_received": sum(n["packets_received"] for n in nodes.values()),
         "packets_missed": sum(n["packets_missed"] for n in nodes.values()),
-        "rejects": {"total": sum(rejects.values()), **rejects}, "rf_flood_alerts": alerts,
+        "rejects": {"total": sum(rejects.values()), **rejects}, "rf_flood_alerts": alerts.get("rf_flood", 0),
+        "edge_reboot_alerts": alerts.get("edge_reboot", 0), "no_link_alerts": alerts.get("no_link_since_boot", 0),
         "triggers": trig, "fan": {"starts": fan_starts, "on_s": fan_time},
         "time_in_state_s": state_time,
         "time_in_state_pct": {s: 100 * v / total_state for s, v in state_time.items()},
@@ -273,6 +274,8 @@ def write_markdown(rep, proj, target, path: Path):
         if k != "total":
             row(f"  · {k}", v)
     row("RF-flood alerts", rep["rf_flood_alerts"])
+    row("Edge reboot alerts (explain each one)", rep["edge_reboot_alerts"])
+    row("No-link-since-boot alerts", rep["no_link_alerts"])
     row("Base-station unexpected resets", rep["base_station_unexpected_resets"], "base_station_unexpected_resets")
     if rep["cloud"]:
         row("Broker disconnects", rep["cloud"]["mqtt_down"], "broker_disconnects")

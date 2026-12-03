@@ -47,6 +47,11 @@ uint32_t cntAuthFail = 0, cntReplay = 0, cntRate = 0, cntMalformed = 0;
 unsigned long floodWindowStart = 0, floodShowUntil = 0;
 uint32_t floodWindowCount = 0;
 bool floodAlerted = false;
+// Set by openPacket() for an authentic, non-replayed packet whose edge boot counter differs from
+// the last one seen from that node: the edge rebooted (power-bank cut-out, reset, or someone
+// plugged into its USB / uploaded a sketch, e.g. to read the key out of EEPROM).
+bool edgeRebooted = false;
+uint32_t edgePrevBoot = 0;
 
 enum Verdict { PKT_OK, PKT_MALFORMED, PKT_AUTH_FAIL, PKT_REPLAY, PKT_RATE };
 const char *verdictName(Verdict v) {
@@ -183,6 +188,8 @@ Verdict openPacket(const uint8_t *buf, uint8_t len, char *json, uint8_t &node, u
 
   NodeState &ns = nodes[node];
   if (ns.seen && (boot < ns.boot || (boot == ns.boot && pseq <= ns.seq))) return PKT_REPLAY;
+  edgeRebooted = ns.seen && boot != ns.boot;   // boot > ns.boot here (older ones are replays)
+  edgePrevBoot = ns.boot;
   ns.seen = true; ns.boot = boot; ns.seq = pseq;
   saveReplayState(node);
 

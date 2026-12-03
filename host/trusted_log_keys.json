@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kid": "38e88d30",
+      "source": "soft",
+      "atecc_serial": "012322fca289cf1cee00",
+      "pubkey": "fe6a7fa2eb91ea9576d9660ec8ee90ac2571c3f7b591e3d25979715ea7dc4ce2a78bb98493b2598802401820a6955ddda73cc268e628728602b6da15362f20a2",
+      "pinned": "2026-12-02",
+      "from": "read directly from the base station's USB serial right after flashing (pubkey line at boot)"
+    }
+  ]
+}

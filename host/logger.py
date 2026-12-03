@@ -17,7 +17,8 @@ log is a record of what the server actually received (STRIDE "R" mitigation).
 Tamper evidence: every record carries "prev_hash" = SHA-256 of the previous record line of the
 same file kind (readings / events), chained across the hour folders. Editing, inserting or
 deleting a line breaks the chain; host/verify_logs.py finds the first broken line and also
-checks the ATECC608A signatures ({"type":"sig"} lines) once the chip is provisioned.
+checks the base station's ES256 signatures ({"type":"sig"} lines) against the keys pinned in
+host/trusted_log_keys.json.
 
 Usage:
     host/.venv/bin/python host/logger.py                 # auto-detect the ESP32 (CP2102)
@@ -193,17 +194,26 @@ def handle_line(line, log, last_seq):
         extra = f" node {msg['node']} boot {msg.get('boot')} seq {msg.get('seq')}" if "node" in msg else ""
         print(f"{RED}{ts[11:19]}  REJECTED packet: {msg.get('reason')}  ({msg.get('len')} B, rssi {msg.get('rssi')}{extra}){RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "alert":
-        print(f"{BOLD}{RED}{ts[11:19]}  SECURITY ALERT: {msg.get('reason')}  ({msg.get('rejects_in_window')} rejects in {msg.get('window_s')} s){RST}", flush=True)
+        why = msg.get("reason")
+        detail = (f"{msg.get('rejects_in_window')} rejects in {msg.get('window_s')} s" if why == "rf_flood" else
+                  f"edge node {msg.get('node')} rebooted (boot {msg.get('boot_prev')} -> {msg.get('boot')}): "
+                  f"power cut, reset, or someone on its USB" if why == "edge_reboot" else
+                  f"no packet from the edge {msg.get('after_s')} s after boot: fan ON (fail-safe)" if why == "no_link_since_boot" else
+                  json.dumps({k: v for k, v in msg.items() if k not in ("type", "reason")}))
+        print(f"{BOLD}{RED}{ts[11:19]}  SECURITY ALERT: {why}  ({detail}){RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "pubkey":
-        print(f"{BOLD}{ts[11:19]}  ATECC608A signing key {msg.get('pubkey', '')[:16]}...  (serial {msg.get('atecc_serial')}){RST}", flush=True)
+        src = "ATECC608A" if msg.get("source", "atecc") == "atecc" else "software (NVS)"
+        print(f"{BOLD}{ts[11:19]}  log signing key {msg.get('kid')} [{src}]  {msg.get('pubkey', '')[:16]}..."
+              f"  (pin once: host/verify_logs.py --pin){RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "key":
         print(f"{BOLD}{ts[11:19]}  link key: {msg.get('result')}  fp {msg.get('key_fp')}{RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "sig":
         pass  # signature of the previous line; logged, checked by verify_logs.py
     elif isinstance(msg, dict) and msg.get("type") == "boot":
         a = msg.get("atecc") or {}
-        sig = ("signing ON" if a.get("signing") else
-               f"ATECC {a.get('serial')} not provisioned, logs unsigned" if a.get("found") else "no ATECC")
+        ls = msg.get("log_sign") or {}
+        sig = (f"logs signed ({ls.get('source')}, key {ls.get('kid')})" if ls.get("on") or a.get("signing") else
+               f"{RED}logs UNSIGNED{RST}{BOLD}")
         key = f"key {msg.get('key_fp')}" if msg.get("keyed") else f"{RED}NOT KEYED{RST}{BOLD}"
         print(f"{BOLD}{ts[11:19]}  BASE STATION BOOT fw {msg.get('fw')} ({msg.get('build')})  reset {msg.get('reset_reason')}"
               f"  {key}  {sig}{RST}", flush=True)
@@ -212,7 +222,8 @@ def handle_line(line, log, last_seq):
         print(f"{BOLD}{ts[11:19]}  STATE {msg.get('from')} -> {sc}{msg.get('to')}{RST}{BOLD}"
               f"  ({msg.get('metric', 'adc')} {msg.get('value', msg.get('adc'))}, via {msg.get('source')}){RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "fan":
-        print(f"{BOLD}{ts[11:19]}  VENT FAN {'ON' if msg.get('fan') else 'OFF'}{RST}", flush=True)
+        why = f"  ({msg['why']})" if msg.get("why") else ""
+        print(f"{BOLD}{ts[11:19]}  VENT FAN {'ON' if msg.get('fan') else 'OFF'}{why}{RST}", flush=True)
     elif isinstance(msg, dict) and msg.get("type") == "summary":
         r, t = msg.get("rejects") or {}, msg.get("triggers") or {}
         print(f"{DIM}{ts[11:19]}  session summary: rx {msg.get('rx')}  missed {msg.get('missed')}  rejected {r.get('total')}"

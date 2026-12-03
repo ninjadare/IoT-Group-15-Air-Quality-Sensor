@@ -375,9 +375,12 @@ function onEvent(e) {
   } else if (e.type === "state") {
     setState(e.to);
     log("state", `${e.from} → ${e.to}${e.value >= 0 ? ` (${e.metric} ${e.value})` : ` (${e.source})`}`, STATE_META[e.to]?.color || "--text");
-  } else if (e.type === "fan") log("fan", e.fan ? "fan ON" : "fan OFF", "--series");
+  } else if (e.type === "fan") log("fan", (e.fan ? "fan ON" : "fan OFF") + (e.why ? ` (${e.why})` : ""), "--series");
   else if (e.type === "reject") log("reject", `${e.reason}${e.node ? " node " + e.node : ""} RSSI ${e.rssi}`, "--critical");
-  else if (e.type === "alert") log("alert", `${e.reason} (${e.rejects_in_window} rejects in ${e.window_s}s)`, "--critical");
+  else if (e.type === "alert") log("alert",
+    e.reason === "rf_flood" ? `rf_flood (${e.rejects_in_window} rejects in ${e.window_s}s)` :
+    e.reason === "edge_reboot" ? `edge node ${e.node} rebooted (boot ${e.boot_prev} → ${e.boot})` :
+    e.reason === "no_link_since_boot" ? `no edge packet ${e.after_s}s after boot: fan on` : e.reason, "--critical");
   else if (e.type === "boot") log("boot", `base station booted (${e.reset_reason}), fw ${e.fw}`, "--text");
   else if (e.type === "cloud") log("cloud", e.event, "--muted");
 }

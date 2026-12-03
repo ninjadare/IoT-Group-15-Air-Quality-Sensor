@@ -557,7 +557,7 @@ void cloudPoll(unsigned long now, void (*emit)(const char *)) {
 
 // Every SERIAL_SUMMARY_MS: the same summary the dashboard shows, printed on USB only, so the PC
 // logger keeps a timestamped snapshot (the last one of a run = the dashboard at the end).
-void cloudSerialSummary(unsigned long now) {
+void cloudSerialSummary(unsigned long now, void (*print)(const char *)) {
   static unsigned long last = 0;
   static CloudStats loopSnap;   // loop()'s own copy; the network task has `snap`
   static char buf[2048];
@@ -568,7 +568,7 @@ void cloudSerialSummary(unsigned long now) {
   memcpy(&loopSnap, &stats, sizeof(stats));
   STATS_UNLOCK();
   buildSummary(buf, sizeof(buf), loopSnap, now);
-  Serial.println(buf);
+  print(buf);   // printSigned(): USB + signature line
 }
 
 bool cloudWifiUp() { return stats.wifiUp; }
