@@ -155,8 +155,12 @@ def analyse(recs):
                 trig["warning"] += 1
             if to in ("WARNING", "CRITICAL") and frm in ("NORMAL", "NO_DATA"):
                 trig["alarm_episodes"] += 1
-        elif typ == "heartbeat" and state is None:
-            set_state(t, m.get("state", "NO_DATA"))
+        elif typ == "heartbeat":
+            if state is None:
+                set_state(t, m.get("state", "NO_DATA"))
+            # Logger started after the base had already connected (no mqtt_up event seen): trust the heartbeat flag.
+            if m.get("mqtt") and mqtt_up is None:
+                mqtt_up, mqtt_since, cloud_seen = True, t0, True
         elif typ == "fan":
             if m.get("fan") and not fan_on:
                 fan_on, fan_since = True, t

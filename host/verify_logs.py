@@ -165,6 +165,9 @@ def check_heartbeats(records, problems):
             continue
         if m.get("type") != "heartbeat":
             continue
+        if not all(isinstance(m.get(k), int) for k in ("uptime_ms", "rx_count")):
+            problems.append(f"{where}: heartbeat line corrupted (serial noise?), skipped in the heartbeat check")
+            continue
         if prev is not None:
             pts, pm, pwhere = prev
             gap = m["uptime_ms"] - pm["uptime_ms"]
@@ -227,7 +230,11 @@ def main():
         keys = [trusted[kid]] if kid in trusted else ([] if kid else list(trusted.values()))
         if kid and kid not in trusted:
             untrusted.add(kid)
-        if s and any(verify_sig(k["pubkey"], bytes.fromhex(d), bytes.fromhex(s)) for k in keys):
+        try:
+            valid = bool(s) and any(verify_sig(k["pubkey"], bytes.fromhex(d), bytes.fromhex(s)) for k in keys)
+        except (ValueError, TypeError):  # corrupted serial line: not hex -> invalid, don't crash the audit
+            valid = False
+        if valid:
             sig_ok[d] = sig_ok.get(d, 0) + 1
         else:
             bad_sigs += 1
