@@ -1,0 +1,196 @@
+{
+  "start": "2026-12-02T19:16:22",
+  "end": "2026-12-05T21:24:59",
+  "duration_h": 74.14356750004822,
+  "metric": "voc_index",
+  "thresholds": [
+    150,
+    300
+  ],
+  "reading_stats": {
+    "count": 17132,
+    "min": 16,
+    "max": 500,
+    "mean": 179.37858977352323,
+    "median": 170.0,
+    "p95": 309
+  },
+  "packet_status": {
+    "ok": 17132
+  },
+  "nodes": {
+    "01": {
+      "sensor": "sgp41",
+      "packets_received": 17132,
+      "packets_missed": 581,
+      "delivery_pct": 96.71992322023372,
+      "edge_reboots": 0,
+      "rssi_mean": -49.090187379604224,
+      "rssi_min": -76,
+      "rssi_max": -43
+    }
+  },
+  "packets_received": 17132,
+  "packets_missed": 581,
+  "rejects": {
+    "total": 0
+  },
+  "rf_flood_alerts": 0,
+  "edge_reboot_alerts": 0,
+  "no_link_alerts": 0,
+  "triggers": {
+    "warning": 27,
+    "critical": 4,
+    "alarm_episodes": 27
+  },
+  "fan": {
+    "starts": 25,
+    "on_s": 66438.53700017929
+  },
+  "time_in_state_s": {
+    "NORMAL": 191938.07899999619,
+    "WARNING": 70037.26200032234,
+    "CRITICAL": 4934.246999740601,
+    "NO_DATA": 0.0
+  },
+  "time_in_state_pct": {
+    "NORMAL": 71.91127169247801,
+    "WARNING": 26.240069727396538,
+    "CRITICAL": 1.8486585801254571,
+    "NO_DATA": 0.0
+  },
+  "base_station_boots": [],
+  "base_station_unexpected_resets": 0,
+  "cloud": {
+    "wifi_down": 0,
+    "mqtt_down": 1,
+    "mqtt_connects": 1,
+    "mqtt_up_pct": 99.96038803742837
+  },
+  "logger_serial_errors": 1,
+  "last_dashboard_summary": {
+    "logged_at": "2026-12-05T21:24:59",
+    "type": "summary",
+    "fw": "e523d7b",
+    "uptime_s": 267167,
+    "epoch": 1796534699,
+    "state": "NORMAL",
+    "fan": false,
+    "metric": "voc_index",
+    "thresholds": {
+      "voc_index": [
+        150,
+        300
+      ],
+      "raw_adc": [
+        100,
+        250
+      ]
+    },
+    "rx": 17685,
+    "missed": 32,
+    "rejects": {
+      "total": 0,
+      "auth_fail": 0,
+      "replay": 0,
+      "rate_limited": 0,
+      "malformed": 0
+    },
+    "triggers": {
+      "warning": 27,
+      "critical": 4,
+      "fan_starts": 27
+    },
+    "fan_on_s": 72414,
+    "time_in_state_s": {
+      "NO_DATA": 41,
+      "NORMAL": 194842,
+      "WARNING": 67345,
+      "CRITICAL": 4934
+    },
+    "nodes": [
+      {
+        "node": 1,
+        "sensor": "sgp41",
+        "status": "ok",
+        "rx": 17685,
+        "missed": 32,
+        "last_seen_s": 6,
+        "metric": "voc_index",
+        "value": 83,
+        "rssi": -52,
+        "snr": 10,
+        "period_s": 60,
+        "seq": 17729
+      }
+    ],
+    "hist": {
+      "voc_index": {
+        "bin": 25,
+        "counts": [
+          1,
+          383,
+          901,
+          898,
+          607,
+          501,
+          6377,
+          3241,
+          2488,
+          707,
+          413,
+          185,
+          181,
+          81,
+          78,
+          201,
+          41,
+          60,
+          67,
+          274
+        ]
+      },
+      "raw_adc": {
+        "bin": 64,
+        "counts": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "cloud": {
+      "wifi_rssi": -40,
+      "pub_ok": 48946,
+      "pub_fail": 0,
+      "queue_dropped": 0,
+      "mqtt_connects": 2
+    }
+  },
+  "delivery_pct": 96.71992322023372,
+  "projection": {
+    "target_hours": 72.0,
+    "method": "linear per-hour rates",
+    "packets_received": 16636.7,
+    "packets_missed": 564.2,
+    "rejects": 0.0,
+    "warning_triggers": 26.2,
+    "critical_triggers": 3.9,
+    "fan_starts": 24.3,
+    "base_station_unexpected_resets": 0.0,
+    "broker_disconnects": 1.0
+  }
+}

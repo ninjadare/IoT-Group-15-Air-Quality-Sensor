@@ -1,8 +1,11 @@
 # Security: STRIDE threat model and device sheet (Group 15)
 
-System: Uno edge node (MQ-135) → 915 MHz LoRa → ESP32 base station (LEDs, fan relay) → USB serial → PC logger (terminal + hourly JSON logs).
-There is no cloud, no Wi-Fi and no dashboard. Staff get their information from the terminal, the logs, the LEDs and the fan.
-So the D and E rows from the first draft ("cloud server", "dashboard admin") are retargeted below at the parts that actually exist.
+System: Uno edge node (SGP41; MQ-135 in the earlier builds) → 915 MHz LoRa → ESP32 base station (LEDs, fan relay) → USB serial → PC logger (terminal + hourly JSON logs), plus an optional ESP32 → MQTT/TLS cloud uplink and a browser dashboard.
+
+The STRIDE table was written for the local system, before the cloud uplink existed. The cloud
+part (TLS-verified broker, separate subscribe-only dashboard user, credentials only in NVS) is
+covered in the peer-review checklist row "Cloud uplink" below. The final section answers the
+Team 14 peer review.
 
 ## STRIDE table
 

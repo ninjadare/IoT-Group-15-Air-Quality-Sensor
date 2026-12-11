@@ -7,6 +7,8 @@ python host/session_report.py logs/run_20261202-191622 --target-hours 72
 python host/verify_logs.py   logs/run_20261202-191622
 ```
 
+The generated report and graphs are copied into [`72h-report/`](72h-report/report.md) (timeline, histogram, time in state, packets per hour, RSSI).
+
 ## Finding revealed by the test (not fixed, by decision)
 
 **Serial output collision / corruption on the ESP32 to PC link.** Over 74 h about 3 % of `rx` lines (553 of 17,685 received packets) and 1,628 event lines arrived at the logger corrupted. The radio and the base station's logic were unaffected (base counters, FSM, fan and cloud publishes all correct); only the PC audit log lost data. Probable cause: two tasks writing to `Serial` at the same time (not proven). The team chose to leave it unfixed and report it as a limitation: a single writer (mutex or queue) for all `Serial` output is the known remedy. This is why the PC log completeness (97 %) is below the base station's own count and why `verify_logs.py` cannot pass this run.

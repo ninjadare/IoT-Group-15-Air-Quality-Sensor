@@ -6,6 +6,8 @@ the flash back over USB and compares it byte for byte with a fresh build.
     ~/.platformio/penv/bin/python tools/verify_flash.py                 # build, then check both boards
     ~/.platformio/penv/bin/python tools/verify_flash.py --build-only    # just print the image hashes
     ~/.platformio/penv/bin/python tools/verify_flash.py --esp-port /dev/cu.SLAB_USBtoUART --uno-port /dev/cu.usbmodem2101
+    (Windows: %USERPROFILE%\.platformio\penv\Scripts\python tools\verify_flash.py --esp-port COM4 --uno-port COM5;
+     ports are only auto-detected on macOS/Linux.)
 
 Run it right before starting the 72 h logger and again right after stopping it (the logger has to
 be stopped: it holds the ESP32's port). Paste the output into the run notes.
@@ -27,8 +29,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PIO_HOME = Path(os.environ.get("PLATFORMIO_CORE_DIR", Path.home() / ".platformio"))
-PIO = PIO_HOME / "penv" / "bin" / "pio"
-PY = PIO_HOME / "penv" / "bin" / "python"
+PENV_BIN = PIO_HOME / "penv" / ("Scripts" if os.name == "nt" else "bin")  # Windows venvs use Scripts/
+PIO = PENV_BIN / "pio"
+PY = PENV_BIN / "python"
 
 
 def sh(cmd, **kw):
@@ -108,7 +111,9 @@ def main():
     print(f"\nedge node (Uno) on {uno or 'NOT FOUND'}")
     if uno:
         avr = PIO_HOME / "packages" / "tool-avrdude"
-        r = sh([avr / "bin" / "avrdude", "-C", avr / "avrdude.conf", "-p", "atmega328p", "-c", "arduino",
+        avrdude = next((p for p in (avr / "bin" / "avrdude", avr / "avrdude", avr / "bin" / "avrdude.exe",
+                                     avr / "avrdude.exe") if p.exists()), avr / "bin" / "avrdude")
+        r = sh([avrdude, "-C", avr / "avrdude.conf", "-p", "atmega328p", "-c", "arduino",
                 "-P", uno, "-b", "115200", "-q", "-U", f"flash:v:{uno_hex}:i"])
         print(f"  -> {'MATCH' if r.returncode == 0 else 'MISMATCH (or avrdude error above)'}")
         ok &= r.returncode == 0
