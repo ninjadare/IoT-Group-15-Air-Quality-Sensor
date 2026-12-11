@@ -72,7 +72,7 @@ Note the 5 s alert mode only adds RFM95W transmit time; the alert stretches (abo
 
 ## 5. Production readiness review (10 pts)
 
-The rubric asks for: service levels, failure-mode table, what breaks at 100 and 1,000 devices, unit cost at volume, on-call runbook. Items marked **TEAM** need numbers or decisions only the team has.
+The rubric asks for: service levels, failure-mode table, what breaks at 100 and 1,000 devices, unit cost at volume, on-call runbook.
 
 ### Service levels (proposed, backed by this run)
 
@@ -112,7 +112,7 @@ Everything above, plus: one gateway cannot cover them (need many gateways and Lo
 
 ### Unit cost at volume
 
-**TEAM:** fill from receipts/quotes. Parts per edge node: Arduino Uno (a bare ATmega328P board would replace it), SGP41 breakout, RFM95W, USB power bank (or a battery pack), enclosure. Per base station: ESP32, RFM95W, OLED, relay, fan, LEDs, buzzer, ATECC608A. Base stations are per site, not per node, which is what makes the cost per monitored point fall at volume.
+Cost: $11 SGP41 + $1 microcontroller (a bare ATmega328P replaces the Uno) + $25 battery = **$37 per edge node**, and **$20 per base station** (base kit cost). The battery cost goes up or down with how long a node has to run between charges (about a week for this battery, extrapolated from the test run) and how long the nodes are kept in service. Parts per edge node: microcontroller, SGP41 breakout, RFM95W, USB power bank (or a battery pack), enclosure. Per base station: ESP32, RFM95W, OLED, relay, fan, LEDs, buzzer, ATECC608A. Base stations are per site, not per node, which is what makes the cost per monitored point fall at volume. Full bill of materials: [hardware.md](hardware.md#bill-of-materials).
 
 ### On-call runbook (short form)
 
@@ -130,4 +130,3 @@ Everything above, plus: one gateway cannot cover them (need many gateways and Lo
 1. Fix the serial corruption (single writer for `Serial` on the ESP32) and re-run a shorter test to confirm audit-log completeness >= 99.9 %.
 2. Take a real mA reading with an inline meter for the "measured vs prediction" row.
 3. Re-baseline the VOC threshold for this room; 26 % WARNING time would be too noisy for staff.
-4. Fill the unit-cost table.

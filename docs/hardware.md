@@ -3,24 +3,46 @@
 Two boards. The edge node runs on a power bank. The base station runs from USB, and the same
 cable carries its serial log to the PC.
 
-## Parts list
+## Bill of materials
 
-| Board | Part | Notes |
-|---|---|---|
-| Edge node | ELEGOO Arduino Uno R3 (ATmega328P, 5 V) | |
-| | Sensirion SGP41 VOC/NOx sensor breakout (I²C 0x59) | Deployed sensor. The bare SGP41 is 1.7–3.6 V, so use a breakout with a regulator and level shifting when you run it from 5 V |
-| | MQ-135 gas sensor module (Flying Fish / MH, AO + DO) + 2N2222 + 1 kΩ | Earlier sensor (see [history.md](history.md)). The transistor switches the heater from D7 |
-| | Adafruit RFM95W LoRa breakout, 915 MHz, with antenna | |
-| | 10,000 mAh 5 V USB power bank | Replaced a 9 V battery, which only lasted about 6–9 h |
-| Base station | ESP32 Dev Module (CP2102 USB) | Lab kit board |
-| | Adafruit RFM95W LoRa breakout, 915 MHz, with antenna | |
-| | Red / yellow / green LEDs + resistors | State display |
-| | SONGLE SRD-05VDC-SL-C 5 V relay, driven by a 2N2222 + 1 kΩ from D12 | Switches the vent fan |
-| | 3–6 V DC mini motor with fan blade | The "vent" |
-| | 470 µF 16 V capacitor on the 5 V rail | Buffers the relay/fan inrush |
-| | Potentiometer on D34, push buttons on D32 / D33 | Pot + Button 1: demo signal injection. Button 2: physical presence for re-keying |
-| | ATECC608A (I²C 0x60) | Lab kit chip. Read-only use; not provisioned, so log signing uses a software key (see [security.md](security.md)) |
-| Not used | Passive buzzer (D27), 128×64 SPI OLED, BMP280, MPU-6050, servo | On the lab board but not driven by the firmware. The OLED's CS (D5) is held high because it shares the SPI bus |
+One complete system (one edge node + one base station), as built for the 72 h test.
+
+| Component | Qty | Board | Notes |
+|---|---|---|---|
+| Arduino Uno R3 (ELEGOO, ATmega328P, 5 V) | 1 | Edge | |
+| Sensirion SGP41 VOC/NOx breakout (I²C 0x59) | 1 | Edge | Deployed sensor. The bare SGP41 is 1.7–3.6 V, so use a breakout with a regulator and level shifting when you run it from 5 V |
+| RFM95W 915 MHz LoRa module (Adafruit breakout) + antenna | 2 | Edge + base | One per board |
+| ESP32 Dev Module (CP2102 USB) | 1 | Base | Lab kit board |
+| 10,000 mAh 5 V USB power bank | 1 | Edge | Replaced a 9 V battery, which only lasted about 6–9 h |
+| 5 V relay (SONGLE SRD-05VDC-SL-C) + 2N2222 transistor + 1 kΩ resistor | 1 | Base | Relay driver on D12, switches the fan |
+| 5 V fan (3–6 V DC mini motor with blade) | 1 | Base | The "vent" |
+| Red, yellow, green LEDs + resistors | 3 | Base | State display |
+| ATECC608A (on the lab board, not provisioned) | 1 | Base | Read-only use; log signing uses a software key until staff provision it (see [security.md](security.md)) |
+| Breadboards, wires, USB cables, diode, 470 µF 16 V capacitor | as needed | Both | The capacitor buffers the relay/fan inrush on the 5 V rail |
+
+Also on the lab board and used: a potentiometer on D34 and push buttons on D32 / D33 (Button 1 =
+demo signal injection, Button 2 = physical presence for re-keying).
+
+Earlier sensor, not in the deployed system: an MQ-135 module (Flying Fish / MH) + 2N2222 +
+1 kΩ to switch its heater from D7 (see [ADR-003](architecture-decisions.md#adr-003-mq-135-with-a-duty-cycled-heater)).
+
+On the lab board but not driven by the firmware: passive buzzer (D27), 128×64 SPI OLED, BMP280,
+MPU-6050, servo. The OLED's CS (D5) is held high because it shares the SPI bus.
+
+### Unit cost at volume
+
+| Item | Cost |
+|---|---|
+| SGP41 | $11 |
+| Microcontroller (a bare ATmega328P replaces the Uno at volume) | $1 |
+| Battery | $25 |
+| **Per edge node** | **$37** |
+| **Per base station** (base kit cost) | **$20** |
+
+The battery cost goes up or down with how long a node has to run between charges (this battery
+would last about a week, extrapolated from the 72 h run) and how long the nodes are kept in
+service. Base stations are per site, not per node, which is what makes the cost per monitored
+point fall at volume.
 
 ## Edge node (Uno R3) wiring
 
@@ -80,7 +102,7 @@ has warmed up.
 
 The base station polls the LoRa G0 pin from `loop()` and does not attach an interrupt.
 RadioHead's interrupt handler did SPI work inside the ISR, which crashed the ESP32 during the
-5 s alert bursts (see [history.md](history.md)).
+5 s alert bursts (see [ADR-006](architecture-decisions.md#adr-006-poll-the-lora-interrupt-pin-on-the-esp32)).
 
 ## Safe testing
 

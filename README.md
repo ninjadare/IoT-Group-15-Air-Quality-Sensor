@@ -45,7 +45,7 @@ The edge node sends a packet every 60 s. While `voc_index` ≥ 150 it sends one 
 | [`host/`](host/) | Python tools for the PC: logger, key provisioning, log verifier, session report |
 | [`dashboard/index.html`](dashboard/index.html) | Single-file web dashboard (MQTT over WebSocket + Chart.js). No server needed |
 | [`tools/`](tools/) | Build helpers: git commit baked into firmware, secret scan, flash read-back check |
-| [`docs/`](docs/) | [Hardware & wiring](docs/hardware.md) · [Security / STRIDE](docs/security.md) · [72 h test results](docs/72h-test-results.md) + [report graphs](docs/72h-report/report.md) · [Project history](docs/history.md) |
+| [`docs/`](docs/) | [Hardware, wiring & bill of materials](docs/hardware.md) · [Architecture decision records](docs/architecture-decisions.md) · [Test plan](docs/test-plan.md) · [72 h test results](docs/72h-test-results.md) + [report graphs](docs/72h-report/report.md) · [Security / STRIDE](docs/security.md) · [Runbook](docs/72h-test-results.md#on-call-runbook-short-form) |
 | `CLAUDE.md` | The team's detailed engineering notes (all design decisions and measurements, also used as context for the Claude Code assistant) |
 
 Firmware builds (`pio run -d <project> -e <env>`):
@@ -54,7 +54,7 @@ Firmware builds (`pio run -d <project> -e <env>`):
 |---|---|---|
 | edge-node | **`sgp`** (default) | **Deployed.** SGP41, 1 Hz sampling, packet every 60 s / 5 s in alert |
 | edge-node | `attack` | Security self-test: sends replays, bit flips, wrong-key forgeries, plaintext, garbage, a flood. **Never deploy** |
-| edge-node | `slice`, `regular`, `regular_ipa`, `warmup`, `powerbank` | Earlier MQ-135 builds and bench tests ([history](docs/history.md)) |
+| edge-node | `slice`, `regular`, `regular_ipa`, `warmup`, `powerbank` | Earlier MQ-135 builds and bench tests ([ADR-003](docs/architecture-decisions.md#adr-003-mq-135-with-a-duty-cycled-heater)) |
 | base-station | **`esp32dev`** (default) | **Deployed** base station |
 | base-station | `demo` | Adds potentiometer signal injection (Button 1) for live demos without gas |
 
@@ -89,7 +89,7 @@ MQTT.js from a CDN, so it needs internet access.
 
 ## Running the full system (hardware)
 
-Wiring for both boards is in [docs/hardware.md](docs/hardware.md).
+Wiring and the bill of materials for both boards are in [docs/hardware.md](docs/hardware.md). The [test plan](docs/test-plan.md) lists every bench test and the 72 h pass criteria.
 
 1. **Flash both boards** (USB connected):
    ```bash
